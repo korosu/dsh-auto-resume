@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build artifacts of local tooling (dist/ IS committed: it is what npm installs)
+*.tsbuildinfo
+
+# Pack / publish artifacts
+*.tgz
+*.pack-*.json
+.pack-*.json
+_publish/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local logs and env
+*.log
+.env
+.env.*
+!.env.example
+
+# Scratch
+tmp/
+*.tmp

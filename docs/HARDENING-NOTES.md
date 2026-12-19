@@ -1,0 +1,71 @@
+# dsh-auto-resume — hardening notes (2026-12-17)
+
+Scope of this pass: review of `src/index.ts`, build reproducibility, lifetime of plugin state, and command registration. Deliberately kept: no request retries, no backoff, no attempt cap, no new config surface.
+
+## Verified
+
+- `npm test` — 22/22 pass; `npm run test:integration` (real Cordis + AgentLoop + GoalService + CommandRuntime + SubagentRuntime from the local DSH checkout, scripted adapter, no network) — 14/14 pass (v0.2.0 adds 8 subagent scenarios: inherited ON, stock OFF, child self-ON, explicit child OFF overriding root ON, root OFF cancelling an inherited hold, human message cancelling a held child, repeated failures without cap, deliberate child cancellation not revived).
+- `npm run build` reproduces `dist/index.js` byte-for-byte (verified by diff against the pre-build artifact), now with `typescript@5.6.3` pinned as an exact `devDependency` — previously the build relied on whatever `tsc` happened to be on PATH (`npx tsc` silently pulled a bogus `tsc@2.0.4` package when none was local). `package-lock.json` is now committed-worthy for reproducible installs.
+
+## Findings and actions
+
+1. **Per-agent state map grew without bound** (`src/index.ts`). `onAgentDisposed` cleared a session's timers but never removed its entry from the internal `states` map, so a long-lived host with many short-lived chats accumulated one `SessionState` (plus a `Set` of own message ids) per dead agent. Fixed: `states.delete(id)` after clearing. Re-created lazily via `getState` if the id ever returns.
+2. **Command registration disposal — left as-is on purpose.** `commands.register()` binds the registration to the plugin fiber via `ctx.effect` (see `ScopedLayers.effect` in `@deepseek-ai/dsh-scope`); tearing the plugin fiber down runs the disposer automatically. Calling the returned unregister a second time from our own effect cleanup would double-undo the layer mutation and risks throwing on dispose, so the plugin relies on Cordis-managed disposal and does not wrap it.
+3. **Listener disposal — left as-is on purpose.** `ctx.on` subscriptions in this plugin ship inside the plugin fiber; the plugin's own `ctx.effect` teardown sets `disposed` and cancels timers, which makes the listeners inert even if they were to outlive the fiber.
+4. **`ownIds` growth is bounded in practice** — one id is added per posted continuation and removed when the matching `agent/inbox/inserted` arrives; a missing insertion event only affects the one matching id, and entries are dropped entirely on dispose/dispose-effect. Not a leak worth a premature cap.
+5. **No attempt cap / no retry** — intentional product decision: no request retries
+   and no backoff; a permanent failure is re-poked every `delayMs` until
+   `/autoresume off` (from v0.3.0 governed by `infiniteAttempts`). Unchanged.
+6. **Deliberate cancellation never revives** — `agent/error` is not emitted for user cancels; covered by unit and integration tests. Unchanged.
+
+## v0.2.0 — subagent support (2026-12-17)
+
+Original v0.1.0 did **not** work on subagents: the timer-based revive lost a race with `SubagentManager.watchLocalSettlement`, which settles and disposes a failed local child as soon as it is idle (the manager only waits for inbox input when no failure was recorded). The delayed `followup` then hit a disposed agent.
+
+- Plugin now detects a resident managed child via optional `ctx.subagents.rootOf(agent)` (root !== agent).
+- **Inheritance:** a managed child without an explicit `/autoresume on|off` inherits the toggle of its tree root; `status` reports the effective value. Root OFF cancels pending revives of children that only inherited it.
+- **Hold:** on `agent/error` for an eligible child the plugin records a pending token; synchronously in the `agent/status` idle listener (which runs before the manager's awaiting-`whenIdle` microtask) it calls `agent.runMaintenance(...)`. The manager's `runMaintenance` close attempt throws "already has active work" and retries; the hold waits `delayMs` (abort-aware, cancellable by human input/OFF/dispose), then arms the goal if any and calls `agent.followup(continue)` from inside the slot. The queued follow-up latches `wakeRequested`; when maintenance ends the driver starts the continue turn and the manager now waits for real activity instead of settling an error.
+- **Human during hold:** a message delivered to the child (`ctx.subagents.prompt` → `agent.followup`) is a foreign `agent/inbox/inserted`, increments the epoch, cancels the token and resolves `cancelWait`; maintenance ends and the latched human turn runs. A failed child never emits `agent/error` on user/parent cancel, so cancellation is not revived.
+- **No change to top-level behaviour** — 6 original integration tests and 22 unit tests still pass; 8 new subagent integration tests pass against real `SubagentRuntime` + in-process spawn provider + JSONL persistence under the OS temp dir (never the user's profile), scripted adapter, no network.
+
+## Open items (not addressed, by design or scope)
+
+- Re-arming a goal is best-effort (`goal.resume` with public `id`/`revision`); any race surfaces as "plain continuation sent instead", never as a crash.
+- `delayMs` is unbounded below (0 = immediate) and unbounded above; no clamp beyond `>= 0`.
+- Since v0.3.0 explicit `/autoresume on|off` choices are durable in `ctx.storageDomain`
+  (domain `dsh_auto_resume`); failover bookkeeping (streak, anchor, `stopped`) remains
+  in-process and the applied model selection is durable in the session log.
+- `dist/` is checked in; keep `npm run build` in the release path so the artifact never drifts from `src/`.
+
+## v0.3.0 — settings, failover, durable toggles (2026-12-18)
+
+- **Native Config + client page.** `src/index.ts` exports a Schemastery `Config` with seven
+  volatile fields (`defaultEnabled` default `false`, `delayMs`, `continueText`,
+  `failureThreshold`, `failureWindowMinutes`, `infiniteAttempts`, `fallbackModels`).
+  `src/client.js` is a self-contained `__ModuleLoader__` bundle registering the
+  `plugins.row.config` slot for `@korosu/dsh-auto-resume#dsh-auto-resume`; `scripts/copy-client.mjs`
+  copies it to `dist/client.js` as part of `npm run build`. `package.json` exports `./client`
+  and declares `dsh.client`.
+- **Volatile reads.** Every event/command resolves config through `readValue()` on the
+  volatile `.get()` refs, so saved settings apply to the running plugin without a restart.
+  `internal/update` additionally reacts to `defaultEnabled` flips: sessions without an
+  explicit choice follow the new default, and flipping it OFF cancels their pending
+  revives. Explicit saved toggles are unaffected.
+- **Storage domain name.** `ctx.storageDomain.open()` validates the unit name against
+  `/^[a-z][a-z0-9_]*$/`; the original hyphenated name was rejected with
+  `StorageError: malformed-medium invalid unit name`. The domain is therefore
+  `dsh_auto_resume` (table `toggles`, version 1, `{enabled, explicit: true, updatedAt}`).
+  Open/put failures are contained with a warning (fail-open to in-memory + live default).
+- **Failover state** lives per agent (`streak`, `lastFailureAt`, `routeKey`, `stopped`,
+  `anchorRoute`, `currentIndex`, `applyingSelection`). The plugin marks its own
+  `model.select` call so the resulting `model/selection` session event is not mistaken for a
+  manual user model change. A manual change resets the streak, clears `stopped` and
+  re-anchors; a successful `turn/end` (`completed`/`max-tokens`) resets the streak and clears
+  `stopped`; a foreign inbox message cancels only the pending revival.
+- **Tests:** `npm test` = 43 host unit tests + 5 headless client tests = 48/48;
+  `npm run test:integration` = 23/23 against real Cordis/AgentLoop/GoalService/
+  CommandRuntime/SubagentRuntime/JSONL persistence/real storage-domain, with a scripted
+  adapter and throwaway temp storage roots (no network, no user profile data touched).
+- **Live check:** the plugin was hot-reloaded in the development profile (no DSH restart);
+  `Config.listConfigs` reports `status: "schema"` with all seven volatile fields.
+  Browser-side visual rendering of the page was not checked (no browser control session).

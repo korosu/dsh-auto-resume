@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="Auto resume">
+  <g fill="none" stroke="#3f7f95" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21.25 9.07 A9 9 0 1 1 18 27.5"/>
+    <path d="M21 24.5 L18 27.5 L21 30.5"/>
+    <path d="M14.75 26.93 A9 9 0 1 1 18 8.5"/>
+    <path d="M15 5.5 L18 8.5 L15 11.5"/>
+  </g>
+  <path d="M15.5 14 L22.5 18 L15.5 22 Z" fill="#d08a3e" stroke="#d08a3e" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>

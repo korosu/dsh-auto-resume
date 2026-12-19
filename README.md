@@ -1,0 +1,229 @@
+# @korosu/dsh-auto-resume
+
+[![npm](https://img.shields.io/npm/v/@korosu/dsh-auto-resume)](https://www.npmjs.com/package/@korosu/dsh-auto-resume)
+[![test](https://github.com/korosu/dsh-auto-resume/actions/workflows/test.yml/badge.svg)](https://github.com/korosu/dsh-auto-resume/actions/workflows/test.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+
+A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) plugin that keeps a chat
+going after a failed turn while you are away. When a turn fails and nobody has sent a new message, it
+waits, then sends one follow-up (`continue` by default) or re-arms an active goal. After a configurable
+number of consecutive failures it switches the session to the next model from your fallback list, and
+can cycle back to the main model when the list runs out. Explicit toggles are saved per chat, and
+managed in-process subagents inherit the setting from the root chat.
+
+This is an unofficial community plugin. It is not affiliated with DeepSeek.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/autoresume on` | Enables auto-resume for this chat (or one specific subagent), saves the choice durably, resets the failure streak and anchors the fallback cycle at the current model. |
+| `/autoresume off` | Disables auto-resume, cancels a pending revival and saves the choice. In a root chat, pending revivals of children that only inherited the toggle are cancelled too. |
+| `/autoresume status` | Shows the effective state and its source (`explicit, saved`, `explicit` or `default`), the current model, the failure streak and the next fallback — or why it stopped. |
+
+The default for a chat without an explicit saved choice is the global `defaultEnabled` setting, which
+is **OFF** by default.
+
+## Install
+
+```sh
+dsh plugin --profile web add @korosu/dsh-auto-resume
+```
+
+Restart `dsh` afterwards. Replace `web` with the name of your profile. Check that the plugin is registered:
+
+```sh
+dsh plugin --profile web list
+```
+
+### Install from a local checkout
+
+Pack the plugin and install the tarball by path:
+
+```sh
+npm install
+npm pack
+dsh plugin --profile web add ./korosu-dsh-auto-resume-<version>.tgz
+```
+
+## Usage
+
+Turn auto-resume on for the chats where you want it, then leave the chat alone. The first time a turn
+fails, the plugin counts the failure and waits `delayMs` (5 seconds by default). If no other message
+arrives in the meantime, it revives the chat once:
+
+1. if the failure streak has reached `failureThreshold` (3 by default), it switches to the next route
+   from `fallbackModels` and resets the streak;
+2. it best-effort re-arms an `active` + `disarmed` goal that still has rounds left;
+3. it posts exactly one synthetic follow-up message (`role: "user"`, source
+   `{ kind: "dsh-auto-resume" }`, text `continueText`).
+
+It never retries the failed model request itself and has no backoff: each revival is one new turn after
+`delayMs`. A permanently failing chat is revived once per delay until it is switched off or the
+fallback chain is exhausted with `infiniteAttempts` disabled.
+
+## Settings
+
+Open **Plugins → Installed → @korosu/dsh-auto-resume → Configure**. The page edits the plugin's native
+volatile config; saving updates the running plugin in place, without restarting DSH.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `defaultEnabled` | `false` | Global default for chats without an explicit `/autoresume on\|off`. Turning it OFF does not erase saved explicit choices; it cancels pending revivals that only used the default. |
+| `delayMs` | `5000` | Fixed delay before a revival. |
+| `continueText` | `continue` | Text of the synthetic follow-up message. |
+| `failureThreshold` | `3` | Integer ≥ 1. The model switches on the first revival after this many consecutive failures. |
+| `failureWindowMinutes` | `15` | `0` = no window. If more than this many minutes pass between failures, the streak restarts at 1. |
+| `infiniteAttempts` | `true` | When the chain is exhausted, wrap back to the anchor model. OFF stops after the last fallback also failed. |
+| `fallbackModels` | `[]` | Ordered list of `{ provider, model, reasoningEffort? }` routes. |
+
+The fallback editor supports adding routes from the live model catalog (grouped by provider, with
+reasoning-effort variants) or entering a provider/model pair manually, plus reordering and removal.
+Duplicate routes are rejected, and a saved route that is not advertised by the current catalog is
+marked with a warning.
+
+## How it works
+
+### Failures and revival
+
+- Every `agent/error` for an enabled agent counts. If the streak is empty, or the gap since the previous
+  failure exceeds `failureWindowMinutes` (when not 0), the streak becomes 1; otherwise it increments.
+- A successful `turn/end` (`completed` or `max-tokens`) resets the streak and clears `stopped`. Aborted,
+  interrupted and failed turns do not reset it.
+- After `delayMs` the plugin waits for the agent to become idle. If no foreign message arrived in the
+  meantime, the inbox is empty, and the agent is still live and enabled, it revives as described in
+  [Usage](#usage).
+
+### Fallback chain
+
+- The anchor is the model the session was on when the first switch happened. The cycle is
+  `[anchor, ...fallbackModels]` without duplicates; the current route is skipped when picking the next
+  one.
+- With `infiniteAttempts: true` the cycle wraps from the last fallback back to the anchor and never
+  stops — each visit gets a fresh threshold of attempts. With `infiniteAttempts: false`, exhausting the
+  chain sets `stopped`; `/autoresume status` then shows
+  `stopped: chain exhausted after N failures on provider/model`. `/autoresume on`, a manual model
+  change, or a successful turn clears `stopped`.
+- A candidate that fails `llm.resolveCallConfig` validation is skipped without burning attempts; if
+  none can be applied the plugin warns and continues on the current route.
+- For a normal session the plugin validates with `ctx.llm.resolveCallConfig` and calls
+  `agent.model.select(selection)` directly. It does not use `session-controller.selectModel`, which
+  would also save the global default model. The choice is appended to the session as a durable
+  `model/selection` event. For a subagent it uses
+  `ctx.subagents.selectModel(childId, selection, { kind: 'user' }, signal)` inside the maintenance hold.
+- The plugin stays on the fallback model after a successful turn. Only an explicit `/autoresume on`, a
+  manual model change, or `agent/disposed` resets the anchor. A manual `model/selection` event (not
+  made by the plugin) resets the streak, clears `stopped` and re-anchors the cycle.
+
+### Cancellation
+
+- Any non-plugin message inserted into the agent's inbox while a revival is pending — during the delay,
+  while waiting for idle, or during the subagent hold — cancels that pending revival and any pending
+  model switch. The plugin's own message id is never treated as human activity.
+- A foreign message cancels only the pending revival. It does not reset the failure streak or clear
+  `stopped`; the chat stays ON.
+- `/autoresume off` cancels a pending revival and saves OFF. Deliberate cancellation of a running turn
+  (user or parent cancel, or abort of the activation signal) does not emit `agent/error`, so it is
+  never revived.
+
+### Durable toggles
+
+Explicit `/autoresume on|off` choices are stored through `ctx.storageDomain` (provided by the base
+bundle) in domain `dsh_auto_resume`, table `toggles`, keyed by `agent.id` / session id, with value
+`{ enabled, explicit: true, updatedAt }`. The underscore matters: the storage backend requires unit
+names matching `/^[a-z][a-z0-9_]*$/`. If storage cannot be opened, the plugin warns and falls back to
+in-memory toggles plus the live `defaultEnabled` value. Failover state (streak, anchor, `stopped`) is
+in-process only; the applied model choice itself persists in the session log.
+
+### Subagents
+
+Managed in-process subagents (`ctx.subagents` / the in-process spawn provider) are supported:
+
+- **Inheritance.** A managed child without its own explicit choice inherits the effective toggle of its
+  subagent tree root (including the global `defaultEnabled`). `/autoresume on` in the root makes failing
+  children revive.
+- **Per-child override.** `/autoresume on` or `/autoresume off` run in a child chat is explicit for that
+  child and saved, winning over the root's toggle.
+- **Staying alive until the revival.** A failed local child is normally settled and disposed by the
+  subagent manager as soon as it becomes idle. The plugin claims a maintenance slot for an eligible
+  failed child at its running→idle transition (before the manager's settlement pass) and holds it for
+  `delayMs`. The revival — including a failover model switch — runs inside that slot, so the manager
+  sees a live follow-up turn instead of an error settlement. Each agent has its own streak and `stopped`
+  state.
+- **Human comes back.** A message delivered to the held child (for example via `ctx.subagents.prompt`)
+  inserts into its inbox, cancels the pending revival and model switch, and releases the hold so the
+  human's turn runs instead.
+- **Root OFF.** Switching the tree root OFF cancels pending revivals of children that only inherited the
+  toggle; children explicitly switched ON are kept.
+
+Not covered: out-of-process subagents (ACP, DSH SDK, Codex, Claude Code and other external providers)
+are not resident local Agents and cannot be revived.
+
+## Updating
+
+Install the new version the same way as the first install (remove and add it again if your `dsh` has no
+update command), then restart `dsh`. Explicit saved toggles survive plugin reloads and DSH restarts;
+failover bookkeeping starts fresh after a restart.
+
+## Disable or remove
+
+Disable without uninstalling by adding this to your profile's `cordis.patch.yml`:
+
+```yaml
+- id: dsh-auto-resume
+  disabled: true
+```
+
+Remove it completely:
+
+```sh
+dsh plugin --profile web remove @korosu/dsh-auto-resume
+```
+
+## Limits
+
+- Explicit toggles are durable across plugin reloads/HMR and DSH restarts. Failover bookkeeping is
+  in-process; the applied model selection persists in the session.
+- No model-request retries and no backoff. With `infiniteAttempts: true` a permanently failing chat is
+  revived once per `delayMs` until switched off; with it OFF the chain stops after the configured
+  attempts.
+- Paused, blocked, complete or already-armed goals are not touched by the goal re-arm step; the chat
+  still gets the plain continuation.
+- The threshold counts every `agent/error`; there is no error-code classification (for example, a
+  context overflow is counted like a provider outage).
+- Subagent revival depends on the host's public `SubagentRuntime` / local provider
+  (`ctx.subagents.rootOf`, `agent.runMaintenance`). If the optional `subagents` service is absent or a
+  child is not a live managed resident, the plugin treats it as an ordinary agent.
+- Built and tested against DeepSeek Harness 0.3.0-rc.3.
+
+## Development
+
+```sh
+git clone https://github.com/korosu/dsh-auto-resume
+cd dsh-auto-resume
+npm install
+npm test
+```
+
+`npm test` runs the unit tests (fake services) and headless checks of the browser bundle. It needs
+neither a running `dsh` nor any model access.
+
+```sh
+npm run build             # tsc (host) + copies src/client.js to dist/client.js
+npm run test:client       # headless client checks only
+npm run test:integration  # real Cordis/AgentLoop/GoalService/CommandRuntime + SubagentRuntime + storage-domain with a scripted adapter
+```
+
+`test:integration` imports the built DeepSeek Harness libraries from a local checkout of the DeepSeek
+Harness repository. Set `DSH_SOURCE_CHECKOUT` to its root (the directory containing
+`vendor/cordis/lib/index.js` and `packages/core/agent-loop/lib/index.js`); when unset, the test looks for
+a `DeepSeekHarness/deepseek-harness` or `github/DeepSeekHarness/deepseek-harness` checkout next to this
+package or its parent directories. It uses an in-memory scripted model adapter and never calls a real
+provider or touches your profile or persisted sessions; subagent tests use a throwaway JSONL persistence
+root and the storage test a throwaway JSON storage root under the OS temp directory. Headless client
+tests exercise the browser bundle with a minimal hook runtime; they do not render CSS — visual
+verification needs the running Web GUI.
+
+## License
+
+MIT.
