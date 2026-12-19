@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
         failureWindowMinutesHint: '0 = no window. If more than this many minutes pass between failures, the streak starts again at 1.',
         infiniteAttempts: 'Infinite attempts (never stop)',
         infiniteAttemptsHint: 'When the fallback chain is exhausted, wrap back to the main model. Turn OFF to stop after the last fallback has also failed.',
+        reviveOnMaxTokens: 'Revive on max-tokens?',
+        reviveOnMaxTokensHint: 'When a reply ends because it hit the output token limit (max-tokens), send a continuation on the current model. This is not counted as a failure and never switches the model. Default ON.',
         fallbackModels: 'Fallback models (in order)',
         fallbackModelsHint: 'When the chain wraps around, the cycle returns to the main model it started from. Each visit gets a fresh threshold of attempts.',
         fallbackEmpty: 'No fallback models configured. With infinite attempts ON, the plugin just sends “continue” on the current model forever.',
@@ -82,6 +84,8 @@ window.__ModuleLoader__.load({
         failureWindowMinutesHint: '0 — без окна. Если между сбоями прошло больше этого времени, серия начинается заново с 1.',
         infiniteAttempts: 'Бесконечные попытки (никогда не останавливаться)',
         infiniteAttemptsHint: 'Когда резервная цепочка исчерпана, цикл возвращается к основной модели. ВЫКЛ — остановиться после последней резервной.',
+        reviveOnMaxTokens: 'Возрождать при max-tokens?',
+        reviveOnMaxTokensHint: 'Если ответ оборвался по лимиту токенов (max-tokens), отправить продолжение на текущей модели. Это не считается сбоем и не переключает модель. По умолчанию ВКЛ.',
         fallbackModels: 'Резервные модели (по порядку)',
         fallbackModelsHint: 'При замыкании цикла он возвращается к основной модели, с которой началось переключение. Каждый заход снова получает свежий порог попыток.',
         fallbackEmpty: 'Резервные модели не заданы. При включённых бесконечных попытках плагин просто отправляет «continue» на текущей модели.',
@@ -233,6 +237,7 @@ window.__ModuleLoader__.load({
       failureThreshold: String(value?.failureThreshold ?? 3),
       failureWindowMinutes: String(value?.failureWindowMinutes ?? 15),
       infiniteAttempts: value?.infiniteAttempts !== false,
+      reviveOnMaxTokens: value?.reviveOnMaxTokens !== false,
       fallbackModels: Array.isArray(value?.fallbackModels) ? value.fallbackModels.map(normalizeFallback) : [],
     })
 
@@ -276,7 +281,7 @@ window.__ModuleLoader__.load({
         setDraft(next)
       }, [
         value?.defaultEnabled, value?.delayMs, value?.continueText, value?.failureThreshold,
-        value?.failureWindowMinutes, value?.infiniteAttempts, JSON.stringify(value?.fallbackModels ?? []),
+        value?.failureWindowMinutes, value?.infiniteAttempts, value?.reviveOnMaxTokens, JSON.stringify(value?.fallbackModels ?? []),
       ])
 
       React.useEffect(() => {
@@ -404,6 +409,7 @@ window.__ModuleLoader__.load({
             failureThreshold: threshold,
             failureWindowMinutes: windowMinutes,
             infiniteAttempts: draft.infiniteAttempts !== false,
+            reviveOnMaxTokens: draft.reviveOnMaxTokens !== false,
             fallbackModels,
           },
         }
@@ -426,6 +432,7 @@ window.__ModuleLoader__.load({
         if (String(next.failureThreshold) !== String(Number(prev.failureThreshold))) ops.push({ op: 'set', path: ['failureThreshold'], value: next.failureThreshold })
         if (String(next.failureWindowMinutes) !== String(Number(prev.failureWindowMinutes))) ops.push({ op: 'set', path: ['failureWindowMinutes'], value: next.failureWindowMinutes })
         if (next.infiniteAttempts !== prev.infiniteAttempts) ops.push({ op: 'set', path: ['infiniteAttempts'], value: next.infiniteAttempts })
+        if (next.reviveOnMaxTokens !== prev.reviveOnMaxTokens) ops.push({ op: 'set', path: ['reviveOnMaxTokens'], value: next.reviveOnMaxTokens })
         if (JSON.stringify(next.fallbackModels) !== JSON.stringify(prev.fallbackModels)) ops.push({ op: 'set', path: ['fallbackModels'], value: next.fallbackModels })
         if (ops.length === 0) {
           setDraft(baseline)
@@ -544,6 +551,7 @@ window.__ModuleLoader__.load({
         numericInput('failureWindowMinutes', 'failureWindowMinutes', 'failureWindowMinutesHint', 0, 1),
         shortWindow ? h('p', { style: styles.warn }, t('shortWindow')) : null,
         checkbox('infiniteAttempts', 'infiniteAttempts', 'infiniteAttemptsHint'),
+        checkbox('reviveOnMaxTokens', 'reviveOnMaxTokens', 'reviveOnMaxTokensHint'),
         h('div', { style: styles.field },
           h('div', { style: styles.label }, t('fallbackModels')),
           h('p', { style: styles.hint }, t('fallbackModelsHint')),

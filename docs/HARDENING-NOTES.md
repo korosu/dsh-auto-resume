@@ -69,3 +69,25 @@ Original v0.1.0 did **not** work on subagents: the timer-based revive lost a rac
 - **Live check:** the plugin was hot-reloaded in the development profile (no DSH restart);
   `Config.listConfigs` reports `status: "schema"` with all seven volatile fields.
   Browser-side visual rendering of the page was not checked (no browser control session).
+
+## v0.3.1 — output-limit cut-offs (max-tokens) (2026-12-19)
+
+- A model reply truncated at the output token limit ends the turn normally with
+  `turn/end` reason `max-tokens`; it does not emit `agent/error`. Such a cut-off is now a second
+  revival trigger: after `delayMs` the plugin sends `continueText` on the current model, re-arms an
+  active disarmed goal, and claims the same maintenance hold for a managed child at its
+  running→idle transition before the subagent manager settles it.
+- max-tokens is not counted as a failure: it resets `streak`/`stopped` (like `completed`), never
+  increments the streak, and never switches models even when the streak is at the threshold. A
+  session with `defaultEnabled: true` and no prior state now gets its state created on a cut-off
+  (`onSessionEvent` no longer returns early for a missing state).
+- New volatile `Config.reviveOnMaxTokens` boolean, default `true`; resolved as `value !== false`
+  (missing value means ON). The client page shows a checkbox after `infiniteAttempts`; turning it OFF
+  via `internal/update` cancels pending max-tokens revivals, and a revival checks the live value
+  before continuing. Error-triggered revivals are unaffected.
+- Cancellation is unchanged: a foreign inbox message cancels a pending cut-off continuation without
+  resetting the streak; a manual user cancel (`turn/end` aborted) never revives.
+- **Tests:** `npm test` = 49 host unit tests + 6 headless client tests = 55/55;
+  `npm run test:integration` = 29/29 (6 new max-tokens tests: normal session, toggle OFF, goal
+  re-arm, manual cancel, inherited subagent, human prompt to a held child). Scripted adapter only
+  (finish reason `{ kind: 'max-tokens' }`), no network.

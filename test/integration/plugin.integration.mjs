@@ -72,6 +72,15 @@ function textResponse(text) {
   ]
 }
 
+/** A reply cut off by the output token limit: a normal turn end with reason max-tokens. */
+function maxTokensResponse(text) {
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    { type: 'finish', reason: { kind: 'max-tokens' } },
+  ]
+}
+
 /** Small request-recording adapter with scripted failures only; never touches the network. */
 class ScriptedAdapter extends LlmAdapter {
   requests = []
@@ -863,5 +872,151 @@ test('real storage-domain: explicit /autoresume toggle survives a plugin reload 
     }
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('max-tokens: a normal session is revived on the current model and it is not counted as a failure', async () => {
+  const { ctx, agent, adapter, inserted } = await setup({
+    script: [maxTokensResponse('reply cut off'), textResponse('finished')],
+    delayMs: 40,
+    providers: ['mock', 'mockB'],
+    config: {
+      failureThreshold: 1,
+      fallbackModels: [{ provider: 'mockB', model: 'mock' }],
+    },
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    const selections = []
+    ctx.on('session/event', (session, event) => {
+      if (session.id === agent.id && event.type === 'model/selection') selections.push(event.data)
+    })
+    agent.followup(human('hello'))
+    await until(() => adapter.requests.length === 2 && agent.status === 'idle', { label: 'max-tokens revival' })
+    assert.deepEqual(adapter.requests.map(request => request.provider), ['mock', 'mock'])
+    const own = ownMessages(inserted)
+    assert.equal(own.length, 1)
+    assert.equal(own[0].source.kind, 'dsh-auto-resume')
+    assert.deepEqual(own[0].content, [{ type: 'text', text: 'continue' }])
+    assert.equal(selections.length, 0, 'max-tokens must not switch models')
+    const status = await slash(ctx, agent, '/autoresume status')
+    assert.match(status.text, /ON/)
+    assert.match(status.text, /failures 0\/1/)
+    await sleep(160)
+    assert.equal(adapter.requests.length, 2, 'exactly one continuation for one cut-off reply')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('max-tokens: reviveOnMaxTokens=false leaves the cut-off turn untouched while the chat stays ON', async () => {
+  const { ctx, agent, adapter, inserted } = await setup({
+    script: [maxTokensResponse('reply cut off'), textResponse('should not be requested')],
+    delayMs: 40,
+    config: { reviveOnMaxTokens: false },
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    agent.followup(human('hello'))
+    await until(() => adapter.requests.length === 1 && agent.status === 'idle', { label: 'cut-off turn to settle' })
+    await sleep(160)
+    assert.equal(adapter.requests.length, 1)
+    assert.equal(ownMessages(inserted).length, 0)
+    const status = await slash(ctx, agent, '/autoresume status')
+    assert.match(status.text, /ON/)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('max-tokens: an active goal disarmed by the cut-off is re-armed and continues on the current model', async () => {
+  const { ctx, agent, adapter, inserted } = await setup({
+    script: [maxTokensResponse('goal round cut off'), textResponse('continued'), textResponse('goal round 2')],
+    delayMs: 40,
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    ctx.goals.create(agent, { objective: 'Verify max-tokens re-arms the goal', maxGoalRounds: 2 })
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle', { label: 'max-tokens goal rounds' })
+    assert.deepEqual(adapter.requests.map(request => request.provider), ['mock', 'mock', 'mock'])
+    const sources = inserted.map(message =>
+      message.source.kind === 'goal' ? `goal#${message.source.round}` : message.source.kind)
+    assert.deepEqual(sources, ['goal#1', 'dsh-auto-resume', 'goal#2'])
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('max-tokens: a manual user cancel is not a cut-off and does not trigger a revival', async () => {
+  const { ctx, agent, adapter, inserted } = await setup({ script: ['hang'], delayMs: 30 })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    agent.followup(human('hello'))
+    await until(() => adapter.requests.length === 1, { label: 'hanging request' })
+    await agent.cancel({ kind: 'user' })
+    await until(() => agent.status === 'idle', { label: 'cancelled turn to settle' })
+    await sleep(150)
+    assert.equal(adapter.requests.length, 1)
+    assert.equal(ownMessages(inserted).length, 0)
+    const status = await slash(ctx, agent, '/autoresume status')
+    assert.match(status.text, /ON/)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('max-tokens: a subagent inheriting ON is revived inside its maintenance hold and stays on the current model', async () => {
+  const { ctx, parent, adapter, inserted, cleanup } = await setupSubagents({
+    script: [maxTokensResponse('child reply cut off'), textResponse('child finished')],
+    delayMs: 120,
+    providers: ['mock', 'mockB'],
+    config: {
+      failureThreshold: 1,
+      fallbackModels: [{ provider: 'mockB', model: 'mock' }],
+    },
+  })
+  try {
+    await slash(ctx, parent, '/autoresume on')
+    const selections = []
+    ctx.on('session/event', (session, event) => {
+      if (event.type === 'model/selection') selections.push({ sessionId: session.id, provider: event.data.provider })
+    })
+    const { activation, childId } = await spawnChild(ctx, parent)
+    const result = await activation.result
+    assert.equal(result.stopReason, 'completed')
+    assert.equal(result.output[0].text, 'child finished')
+    assert.deepEqual(adapter.requests.map(request => request.provider), ['mock', 'mock'])
+    const own = ownMessages(messagesFor(inserted, childId))
+    assert.equal(own.length, 1)
+    assert.deepEqual(own[0].content, [{ type: 'text', text: 'continue' }])
+    assert.equal(selections.filter(entry => entry.provider === 'mockB').length, 0)
+  } finally {
+    await cleanup()
+  }
+})
+
+test('max-tokens: a human prompt to a held child cancels the pending continuation', async () => {
+  const { ctx, parent, adapter, inserted, cleanup } = await setupSubagents({
+    script: [maxTokensResponse('child reply cut off'), textResponse('human answer')],
+    delayMs: 300,
+  })
+  try {
+    await slash(ctx, parent, '/autoresume on')
+    const { activation, childId } = await spawnChild(ctx, parent)
+    await until(() => adapter.requests.length === 1, { label: 'child cut-off request' })
+    await sleep(30)
+    await ctx.subagents.prompt({
+      requestId: `human-${randomUUID()}`,
+      childSessionId: childId,
+      delivery: 'queue',
+      content: [{ type: 'text', text: 'I am back' }],
+    }, new AbortController().signal)
+    const result = await activation.result
+    assert.equal(result.stopReason, 'completed')
+    assert.equal(result.output[0].text, 'human answer')
+    assert.deepEqual(adapter.requests.map(request => request.provider), ['mock', 'mock'])
+    assert.equal(ownMessages(messagesFor(inserted, childId)).length, 0)
+  } finally {
+    await cleanup()
   }
 })

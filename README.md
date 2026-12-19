@@ -5,8 +5,9 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) plugin that keeps a chat
-going after a failed turn while you are away. When a turn fails and nobody has sent a new message, it
-waits, then sends one follow-up (`continue` by default) or re-arms an active goal. After a configurable
+going after a failed turn or a reply cut off by the output token limit while you are away. When a turn
+fails or ends with `max-tokens` and nobody has sent a new message, it waits, then sends one follow-up
+(`continue` by default) or re-arms an active goal. After a configurable
 number of consecutive failures it switches the session to the next model from your fallback list, and
 can cycle back to the main model when the list runs out. Explicit toggles are saved per chat, and
 managed in-process subagents inherit the setting from the root chat.
@@ -62,6 +63,15 @@ It never retries the failed model request itself and has no backoff: each reviva
 `delayMs`. A permanently failing chat is revived once per delay until it is switched off or the
 fallback chain is exhausted with `infiniteAttempts` disabled.
 
+A reply cut off by the model's output token limit ends its turn normally with reason `max-tokens`; it is
+not an `agent/error` and is never counted as a failure. With `reviveOnMaxTokens` enabled (the default),
+the same single `continue` follow-up is sent after `delayMs` on the **current** model — no streak
+increment and no fallback switch. The turn still resets the failure streak and clears `stopped`, as a
+successful turn does. For a subagent the plugin holds the child's maintenance slot exactly like in the
+error path, so the cut-off child is not settled before the continuation is queued. A human message during
+the delay or the hold cancels the pending continuation, and a manual cancel of a running turn is still
+never revived.
+
 ## Settings
 
 Open **Plugins → Installed → @korosu/dsh-auto-resume → Configure**. The page edits the plugin's native
@@ -75,6 +85,7 @@ volatile config; saving updates the running plugin in place, without restarting 
 | `failureThreshold` | `3` | Integer ≥ 1. The model switches on the first revival after this many consecutive failures. |
 | `failureWindowMinutes` | `15` | `0` = no window. If more than this many minutes pass between failures, the streak restarts at 1. |
 | `infiniteAttempts` | `true` | When the chain is exhausted, wrap back to the anchor model. OFF stops after the last fallback also failed. |
+| `reviveOnMaxTokens` | `true` | Send a continuation when a reply ends with `max-tokens` (output token limit reached). Not a failure: never increments the streak and never switches models. OFF leaves cut-off turns untouched while the chat stays ON. |
 | `fallbackModels` | `[]` | Ordered list of `{ provider, model, reasoningEffort? }` routes. |
 
 The fallback editor supports adding routes from the live model catalog (grouped by provider, with
@@ -93,6 +104,18 @@ marked with a warning.
 - After `delayMs` the plugin waits for the agent to become idle. If no foreign message arrived in the
   meantime, the inbox is empty, and the agent is still live and enabled, it revives as described in
   [Usage](#usage).
+
+### Output-limit cut-offs (max-tokens)
+
+- A `turn/end` whose reason is `max-tokens` is the second revival trigger alongside `agent/error`.
+  The plugin sends one `continueText` follow-up after `delayMs` on the current model, re-arms an active
+  goal that the goal driver disarmed because of the cut-off, and holds a subagent's maintenance slot
+  before the manager settles the child. `reviveOnMaxTokens: false` disables this trigger.
+- It does not increment the streak, does not set `stopped` and never picks a fallback route, even when
+  the streak has already reached `failureThreshold`; the turn is treated like a successful turn for
+  streak bookkeeping. Turning `reviveOnMaxTokens` OFF while a cut-off revival is pending cancels it.
+- The same cancellation rules apply: a foreign inbox message cancels a pending continuation (without
+  resetting the streak), and `turn/end` with reason `aborted` from a manual cancel never schedules one.
 
 ### Fallback chain
 
@@ -189,6 +212,8 @@ dsh plugin --profile web remove @korosu/dsh-auto-resume
   attempts.
 - Paused, blocked, complete or already-armed goals are not touched by the goal re-arm step; the chat
   still gets the plain continuation.
+- Output-limit cut-offs (`max-tokens`) are revived only while `reviveOnMaxTokens` is ON (default). They
+  are not failures and never contribute to the failure threshold or fallback chain.
 - The threshold counts every `agent/error`; there is no error-code classification (for example, a
   context overflow is counted like a provider outage).
 - Subagent revival depends on the host's public `SubagentRuntime` / local provider

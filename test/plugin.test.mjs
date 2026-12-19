@@ -605,12 +605,13 @@ test('native Config declares all volatile settings and defaults defaultEnabled t
   assert.ok(Config && typeof Config.toJSON === 'function')
   const schema = Config.toJSON()
   const props = Config.dict
-  for (const key of ['defaultEnabled', 'delayMs', 'continueText', 'failureThreshold', 'failureWindowMinutes', 'infiniteAttempts', 'fallbackModels']) {
+  for (const key of ['defaultEnabled', 'delayMs', 'continueText', 'failureThreshold', 'failureWindowMinutes', 'infiniteAttempts', 'reviveOnMaxTokens', 'fallbackModels']) {
     assert.ok(props[key], `Config must declare ${key}`)
     assert.equal(props[key].meta.volatile, true, `${key} must be volatile`)
   }
   assert.equal(props.defaultEnabled.meta.default, false)
   assert.equal(props.infiniteAttempts.meta.default, true)
+  assert.equal(props.reviveOnMaxTokens.meta.default, true)
   assert.equal(props.failureThreshold.meta.default, 3)
   assert.equal(props.failureWindowMinutes.meta.default, 15)
   assert.deepEqual(props.fallbackModels.meta.default, [])
@@ -948,5 +949,90 @@ test('persistence put failure is contained and the toggle still applies in memor
   assert.equal(result.kind, 'success')
   assert.match(result.text, /^autoresume: ON \(explicit\)/)
   assert.ok(h.warnings.some((args) => String(args[0]).includes('could not persist')))
+  h.dispose()
+})
+
+function exposeAgent(h, ...agents) {
+  h.services.agents = {
+    get(id) {
+      return agents.find(agent => agent.id === id)
+    },
+  }
+}
+
+test('max-tokens turn/end revives on the current model without counting as a failure or switching', async () => {
+  const h = createHarness(fallbackConfig({ delayMs: 10, failureThreshold: 1 }))
+  const a = createModelAgent(h, 'session-a')
+  h.services.llm = createLlm()
+  exposeAgent(h, a)
+  await h.command(a, 'on')
+  a.setBusy(true)
+  h.emit('session/event', { id: 'session-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
+  await sleep(30)
+  assert.equal(a.sent.length, 0, 'must wait for the agent to become idle')
+  a.setBusy(false)
+  await waitFor(() => a.sent.length === 1, 1500, 'max-tokens revival')
+  assert.deepEqual(a.sent[0].content, [{ type: 'text', text: 'continue' }])
+  assert.equal(a.sent[0].source.kind, 'dsh-auto-resume')
+  assert.deepEqual(readModelOf(a), { provider: 'main', model: 'm1' })
+  assert.equal(a.model.selected.length, 0, 'max-tokens must not trigger a fallback switch')
+  assert.match((await h.command(a, 'status')).text, /failures 0\/1/)
+  h.dispose()
+})
+
+test('reviveOnMaxTokens=false disables max-tokens revival while the chat stays ON', async () => {
+  const h = createHarness({ delayMs: 8, defaultEnabled: true, reviveOnMaxTokens: false })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  h.emit('session/event', { id: 'session-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
+  await sleep(40)
+  assert.equal(a.sent.length, 0)
+  assert.match((await h.command(a, 'status')).text, /^autoresume: ON/)
+  h.dispose()
+})
+
+test('aborted turn/end never schedules a max-tokens revival', async () => {
+  const h = createHarness({ delayMs: 8, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  h.emit('session/event', { id: 'session-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+  await sleep(40)
+  assert.equal(a.sent.length, 0)
+  h.dispose()
+})
+
+test('a human message during the delay cancels a pending max-tokens revival; streak stays 0', async () => {
+  const h = createHarness({ delayMs: 40, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  h.emit('session/event', { id: 'session-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
+  await sleep(10)
+  a.human('I will handle it')
+  await sleep(70)
+  assert.equal(a.sent.length, 0)
+  assert.match((await h.command(a, 'status')).text, /failures 0\/3/)
+  h.dispose()
+})
+
+test('max-tokens revival re-arms an active disarmed goal and continues', async () => {
+  const goals = createGoals({ ...activeDisarmedGoal })
+  const h = createHarness({ delayMs: 8, defaultEnabled: true }, { services: { goals } })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  h.emit('session/event', { id: 'session-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
+  await waitFor(() => a.sent.length === 1, 1500, 'max-tokens revival with goal')
+  assert.equal(goals.calls.length, 1)
+  assert.deepEqual(goals.calls[0].ref, { id: 'goal-1', revision: 7 })
+  h.dispose()
+})
+
+test('turning reviveOnMaxTokens off via internal/update cancels a pending max-tokens revival', async () => {
+  const h = createHarness({ delayMs: 50, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  h.emit('session/event', { id: 'session-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } })
+  h.emit('internal/update', { delayMs: 50, defaultEnabled: true, reviveOnMaxTokens: false }, () => undefined)
+  await sleep(80)
+  assert.equal(a.sent.length, 0)
   h.dispose()
 })

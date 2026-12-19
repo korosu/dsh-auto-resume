@@ -129,7 +129,7 @@ function findByAria(tree, label) {
 }
 
 test('package manifest exposes the client artifact and the browser plugin entry', () => {
-  assert.equal(pkg.version, '0.3.0')
+  assert.equal(pkg.version, '0.3.1')
   assert.equal(pkg.exports['./client'], './dist/client.js')
   assert.ok(existsSync(path.join(root, 'dist/client.js')))
   assert.equal(pkg.dsh.client.platform, 'web')
@@ -337,4 +337,52 @@ test('client summary and settings form are read-only aware', () => {
   const tree = pageTree(entry, form, React, render)
   assert.match(textOf(tree), /read-only/)
   assert.equal(findButton(tree, 'Save').props.disabled, true)
+})
+
+test('client shows the revive-on-max-tokens toggle ON by default and saves turning it off', async () => {
+  const registration = loadClient()
+  const { React, render } = makeReact()
+  const plugin = registration.factory(() => React)
+  let entry = null
+  plugin.apply({
+    inject(_names, cb) { cb({ effect(fn) { fn() }, get() { return null } }) },
+    slots: {
+      inject(_owner, register) { return register() },
+      register(_def, registered) { entry = registered; return () => {} },
+    },
+  })
+  const calls = []
+  const form = {
+    state: {
+      status: 'ready',
+      revision: 11,
+      writable: true,
+      value: {
+        defaultEnabled: false, delayMs: 5000, continueText: 'continue',
+        failureThreshold: 3, failureWindowMinutes: 15, infiniteAttempts: true,
+        fallbackModels: [],
+      },
+    },
+    async mutate(ops, revision) {
+      calls.push({ ops, revision })
+      return true
+    },
+  }
+  let tree = pageTree(entry, form, React, render)
+  assert.match(textOf(tree), /Revive on max-tokens\?/)
+  let toggle = null
+  walk(tree, (node) => {
+    if (node.type === 'input' && node.props.id === 'dsh-auto-resume-reviveOnMaxTokens') toggle = node
+  })
+  assert.ok(toggle, 'reviveOnMaxTokens checkbox must be rendered')
+  assert.equal(toggle.props.checked, true, 'toggle defaults to ON when the value omits the field')
+  toggle.props.onChange({ target: { checked: false } })
+  tree = pageTree(entry, form, React, render)
+  findButton(tree, 'Save').props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(calls.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].ops)), [
+    { op: 'set', path: ['reviveOnMaxTokens'], value: false },
+  ])
+  assert.equal(calls[0].revision, 11)
 })

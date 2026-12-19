@@ -65,6 +65,10 @@ export const Config = z.object({
     .default(true)
     .description('Бесконечные попытки: после конца цепочки возвращаться к основной модели и никогда не останавливаться. Если выключено — остановиться после исчерпания цепочки.')
     .volatile(),
+  reviveOnMaxTokens: z.boolean()
+    .default(true)
+    .description('Возобновлять ход после обрезки ответа по лимиту токенов (turn/end max-tokens): отправить продолжение на текущей модели. Не считается сбоем для порога и резервных моделей.')
+    .volatile(),
   fallbackModels: z.array(z.object({
     provider: z.string().required().description('Провайдер (id из каталога).'),
     model: z.string().required().description('Модель.'),
@@ -82,6 +86,7 @@ interface ResolvedConfig {
   readonly failureThreshold: number
   readonly failureWindowMinutes: number
   readonly infiniteAttempts: boolean
+  readonly reviveOnMaxTokens: boolean
   readonly fallbackModels: readonly Route[]
 }
 
@@ -178,6 +183,8 @@ interface PluginContext {
 interface PendingRevive {
   timer: ReturnType<typeof setTimeout> | undefined
   readonly epoch: number
+  /** What scheduled this revive: a real error or a turn cut off by max-tokens. */
+  readonly trigger: 'error' | 'max-tokens'
   /** True when the errored agent is a live managed in-process subagent. */
   readonly isChild: boolean
   readonly root?: AgentLike
@@ -283,6 +290,8 @@ function resolveConfig(raw: unknown): ResolvedConfig {
     : DEFAULT_FAILURE_WINDOW_MINUTES
   const infiniteValue = readValue(input.infiniteAttempts)
   const infiniteAttempts = infiniteValue !== false
+  const reviveOnMaxTokensValue = readValue(input.reviveOnMaxTokens)
+  const reviveOnMaxTokens = reviveOnMaxTokensValue !== false
   const defaultEnabledValue = readValue(input.defaultEnabled)
   const defaultEnabled = defaultEnabledValue === true
   const fallbackValue = readValue(input.fallbackModels)
@@ -300,6 +309,7 @@ function resolveConfig(raw: unknown): ResolvedConfig {
     failureThreshold,
     failureWindowMinutes,
     infiniteAttempts,
+    reviveOnMaxTokens,
     fallbackModels,
   }
 }
@@ -466,6 +476,19 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       return false
     }
     return true
+  }
+
+  /** Resolve the exact live agent for a session id (used by session-only events). */
+  const liveAgentById = (agentId: string): AgentLike | undefined => {
+    try {
+      const service = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      const agents = service as { get?: (id: string) => unknown } | undefined
+      if (!agents || typeof agents.get !== 'function') return undefined
+      const agent = agents.get(agentId)
+      return isAgentLike(agent) ? agent : undefined
+    } catch {
+      return undefined
+    }
   }
 
   /**
@@ -719,7 +742,9 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
 
   /**
    * Validate a pending revive and, if still wanted, switch route when the
-   * streak reached the threshold, then arm the goal and continue.
+   * streak reached the threshold, then arm the goal and continue. A revival
+   * scheduled by `max-tokens` is not a failure: it never switches routes and
+   * simply continues on the current model (unless a real error superseded it).
    */
   const reviveNow = async (agent: AgentLike, state: SessionState, token: PendingRevive, signal?: AbortSignal): Promise<void> => {
     if (state.pending !== token) return
@@ -731,7 +756,13 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       if (state.pending === token) state.pending = undefined
       return
     }
-    if (state.stopped) {
+    const config = cfg()
+    if (token.trigger === 'max-tokens' && !config.reviveOnMaxTokens) {
+      if (state.pending === token) state.pending = undefined
+      return
+    }
+    const maxTokensOnly = token.trigger === 'max-tokens' && state.streak === 0 && !state.stopped
+    if (!maxTokensOnly && state.stopped) {
       if (state.pending === token) state.pending = undefined
       return
     }
@@ -743,8 +774,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       if (state.pending === token) state.pending = undefined
       return
     }
-    const config = cfg()
-    if (state.streak >= config.failureThreshold) {
+    if (!maxTokensOnly && state.streak >= config.failureThreshold) {
       let outcome: 'none' | 'switched' | 'stopped'
       try {
         outcome = await maybeSwitchRoute(agent, state, token, signal)
@@ -855,11 +885,40 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     }
   }
 
+  /**
+   * Schedule a revival for a live agent. Root agents wait a fixed delay and
+   * then for idleness; managed subagents must claim the maintenance slot
+   * synchronously on the idle transition (before manager settlement), so the
+   * hold is started as soon as the agent reports idle (or immediately if it
+   * already does).
+   */
+  const scheduleRevive = (agent: AgentLike, state: SessionState, trigger: 'error' | 'max-tokens'): void => {
+    const root = managedRoot(agent)
+    const isChild = root !== undefined
+    const token: PendingRevive = {
+      epoch: state.epoch,
+      timer: undefined,
+      trigger,
+      isChild,
+      ...(root === undefined ? {} : { root, rootId: root.id }),
+      inheritedFromRoot: isChild && !state.explicit,
+    }
+    state.pending = token
+    if (isChild) {
+      // Normally the idle transition follows synchronously; claim there. If
+      // the agent already reports idle, claim right away.
+      if (agent.status === 'idle') startHold(agent, state, token)
+      return
+    }
+    token.timer = setTimeout(() => {
+      void revive(agent, state, token)
+    }, cfg().delayMs)
+  }
+
   const onAgentError = (payload: any): void => {
     const agent: unknown = payload?.agent
     if (!isAgentLike(agent)) return
     const root = managedRoot(agent)
-    const isChild = root !== undefined
     const state = getState(agent.id)
     const config = cfg()
     const enabled = effectiveEnabled(agent, root)
@@ -890,23 +949,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     // Queued work will wake the agent on its own; if that work fails, a new
     // error event decides again.
     if (hasQueuedInput(agent)) return
-    const token: PendingRevive = {
-      epoch: state.epoch,
-      timer: undefined,
-      isChild,
-      ...(root === undefined ? {} : { root, rootId: root.id }),
-      inheritedFromRoot: isChild && !state.explicit,
-    }
-    state.pending = token
-    if (isChild) {
-      // Normally the idle transition follows synchronously; claim there. If
-      // the agent already reports idle, claim right away.
-      if (agent.status === 'idle') startHold(agent, state, token)
-      return
-    }
-    token.timer = setTimeout(() => {
-      void revive(agent, state, token)
-    }, config.delayMs)
+    scheduleRevive(agent, state, 'error')
   }
 
   const onAgentStatus = (payload: any): void => {
@@ -953,18 +996,39 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
 
   const onSessionEvent = (session: any, event: any): void => {
     const id = session?.id
-    if (typeof id !== 'string') return
-    const state = states.get(id)
-    if (!state || !event || typeof event.type !== 'string') return
+    if (typeof id !== 'string' || !event || typeof event.type !== 'string') return
     if (event.type === 'turn/end') {
       const kind = event.data?.reason?.kind
+      let state = states.get(id)
       if (kind === 'completed' || kind === 'max-tokens') {
-        state.streak = 0
-        state.lastFailureAt = null
-        state.stopped = false
+        if (state) {
+          state.streak = 0
+          state.lastFailureAt = null
+          state.stopped = false
+        }
+      }
+      if (kind === 'max-tokens') {
+        // A reply cut off by the output token limit ends the turn normally:
+        // there is no agent/error. Treat it as a second revival trigger, but
+        // never as a failure (no streak, no route switch).
+        if (!cfg().reviveOnMaxTokens) return
+        if (state?.pending !== undefined) return
+        const agent = liveAgentById(id)
+        if (!agent) return
+        // The session may not have a state yet (no error and no command so
+        // far): create it so the default toggle and saved explicit choice
+        // still apply to a plain max-tokens cut-off.
+        state = state ?? getState(id)
+        if (state.pending !== undefined) return
+        const root = managedRoot(agent)
+        if (!effectiveEnabled(agent, root)) return
+        if (hasQueuedInput(agent)) return
+        scheduleRevive(agent, state, 'max-tokens')
       }
       return
     }
+    const state = states.get(id)
+    if (!state) return
     if (event.type === 'model/selection') {
       if (state.applyingSelection > 0) return
       const route = normalizeRoute(event.data)
@@ -1128,6 +1192,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
 
   warnIfWindowTooShort(cfg())
   let lastDefaultEnabled = cfg().defaultEnabled
+  let lastReviveOnMaxTokens = cfg().reviveOnMaxTokens
 
   ctx.on('internal/update', (nextConfig: unknown, next: unknown) => {
     try {
@@ -1142,6 +1207,17 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
           if (!config.defaultEnabled) {
             state.epoch += 1
             cancelPending(state)
+          }
+        }
+      }
+      if (lastReviveOnMaxTokens !== config.reviveOnMaxTokens) {
+        lastReviveOnMaxTokens = config.reviveOnMaxTokens
+        if (!config.reviveOnMaxTokens) {
+          for (const state of states.values()) {
+            if (state.pending?.trigger === 'max-tokens') {
+              state.epoch += 1
+              cancelPending(state)
+            }
           }
         }
       }
