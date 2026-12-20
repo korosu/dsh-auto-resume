@@ -129,7 +129,7 @@ function findByAria(tree, label) {
 }
 
 test('package manifest exposes the client artifact and the browser plugin entry', () => {
-  assert.equal(pkg.version, '0.3.1')
+  assert.equal(pkg.version, '0.4.0')
   assert.equal(pkg.exports['./client'], './dist/client.js')
   assert.ok(existsSync(path.join(root, 'dist/client.js')))
   assert.equal(pkg.dsh.client.platform, 'web')
@@ -148,13 +148,26 @@ test('client registers the row configuration slot with the expected key', () => 
   assert.deepEqual([...plugin.inject], ['slots'])
   let slot = null
   let localeRegistered = false
+  let contribution = null
   const ctx = {
     inject(names, cb) {
-      assert.deepEqual([...names], ['locale'])
-      localeRegistered = true
+      const list = [...names]
+      if (list.length === 1 && list[0] === 'locale') {
+        localeRegistered = true
+        cb({
+          effect(effect) { effect() },
+          get() { return null },
+        })
+        return
+      }
+      assert.deepEqual(list, ['commandUi', 'sessions', 'remote'])
       cb({
         effect(effect) { effect() },
-        get() { return null },
+        get(name) {
+          if (name === 'commandUi') return { register(c) { contribution = c; return () => {} } }
+          if (name === 'sessions') return { subagentAddress() { return undefined } }
+          return undefined
+        },
       })
     },
     slots: {
@@ -170,6 +183,9 @@ test('client registers the row configuration slot with the expected key', () => 
   }
   plugin.apply(ctx)
   assert.equal(localeRegistered, true)
+  assert.ok(contribution, 'the subagent command contribution must be registered')
+  assert.equal(contribution.name, 'autoresume')
+  assert.equal(contribution.available({ sessionId: 'root-session' }), false)
   assert.ok(slot)
   assert.equal(slot.def.name, 'plugins.row.config')
   assert.equal(slot.def.key, '@korosu/dsh-auto-resume#dsh-auto-resume')
@@ -385,4 +401,119 @@ test('client shows the revive-on-max-tokens toggle ON by default and saves turni
     { op: 'set', path: ['reviveOnMaxTokens'], value: false },
   ])
   assert.equal(calls[0].revision, 11)
+})
+
+test('client exposes restore-on-startup OFF by default and saves turning it on', async () => {
+  const registration = loadClient()
+  const { React, render } = makeReact()
+  const plugin = registration.factory(() => React)
+  let entry = null
+  plugin.apply({
+    inject(_names, cb) { cb({ effect(fn) { fn() }, get() { return null } }) },
+    slots: {
+      inject(_owner, register) { return register() },
+      register(_def, registered) { entry = registered; return () => {} },
+    },
+  })
+  const calls = []
+  const form = {
+    state: {
+      status: 'ready',
+      revision: 4,
+      writable: true,
+      value: {
+        defaultEnabled: false, delayMs: 5000, continueText: 'continue',
+        failureThreshold: 3, failureWindowMinutes: 15, infiniteAttempts: true,
+        reviveOnMaxTokens: true, fallbackModels: [],
+      },
+    },
+    async mutate(ops, revision) {
+      calls.push({ ops, revision })
+      return true
+    },
+  }
+  let tree = pageTree(entry, form, React, render)
+  let toggle = null
+  walk(tree, (node) => {
+    if (node.type === 'input' && node.props.id === 'dsh-auto-resume-restoreInterruptedOnStartup') toggle = node
+  })
+  assert.ok(toggle, 'restoreInterruptedOnStartup checkbox must be rendered')
+  assert.equal(toggle.props.checked, false, 'toggle defaults to OFF when the value omits the field')
+  toggle.props.onChange({ target: { checked: true } })
+  tree = pageTree(entry, form, React, render)
+  findButton(tree, 'Save').props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(calls.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].ops)), [
+    { op: 'set', path: ['restoreInterruptedOnStartup'], value: true },
+  ])
+  assert.equal(calls[0].revision, 4)
+})
+
+test('client registers a subagent /autoresume popup that executes host commands for the child session', async () => {
+  const registration = loadClient()
+  const { React } = makeReact()
+  const plugin = registration.factory(() => React)
+  let contribution = null
+  const executed = []
+  const notices = []
+  const ctx = {
+    inject(names, cb) {
+      const list = [...names]
+      if (list.length === 1 && list[0] === 'locale') {
+        cb({ effect(effect) { effect() }, get() { return null } })
+        return
+      }
+      assert.deepEqual(list, ['commandUi', 'sessions', 'remote'])
+      cb({
+        effect(effect) { effect() },
+        get(name) {
+          if (name === 'commandUi') return { register(c) { contribution = c; return () => {} } }
+          if (name === 'sessions') {
+            return {
+              subagentAddress(sessionId) { return sessionId.startsWith('child-') ? { mode: 'continuable' } : undefined },
+              scope(sessionId) {
+                return {
+                  get(service) {
+                    assert.equal(service, 'conversation')
+                    return { input: { for() { return { notify(level, text) { notices.push({ sessionId, level, text }) } } } } }
+                  },
+                }
+              },
+            }
+          }
+          if (name === 'remote') {
+            return {
+              commands: {
+                async execute(sessionId, line, attachments) {
+                  executed.push({ sessionId, line, attachments })
+                  if (line === '/autoresume off') return { ok: false, error: { message: 'offline' } }
+                  return { ok: true, value: { commandId: 'cmd-1', result: { kind: 'success', text: 'autoresume: ON (explicit, saved)' } } }
+                },
+              },
+            }
+          }
+          return undefined
+        },
+      })
+    },
+    slots: { inject() {}, register() { return () => {} } },
+  }
+  plugin.apply(ctx)
+  assert.ok(contribution)
+  assert.equal(contribution.name, 'autoresume')
+  assert.equal(contribution.available({ sessionId: 'child-1' }), true)
+  assert.equal(contribution.available({ sessionId: 'root-1' }), false)
+  assert.equal(contribution.ui.kind, 'popupSelect')
+  const options = await contribution.ui.options({ sessionId: 'child-1' }, new AbortController().signal)
+  assert.deepEqual([...options].map(option => option.id), ['on', 'off', 'status'])
+  await contribution.ui.onSelect(options.find(option => option.id === 'on'), { sessionId: 'child-1' })
+  assert.deepEqual(JSON.parse(JSON.stringify(executed.at(-1))), { sessionId: 'child-1', line: '/autoresume on', attachments: [] })
+  await contribution.ui.onSelect(options.find(option => option.id === 'status'), { sessionId: 'child-1' })
+  assert.equal(executed.at(-1).line, '/autoresume status')
+  assert.equal(notices.length, 0)
+  await contribution.ui.onSelect(options.find(option => option.id === 'off'), { sessionId: 'child-1' })
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].level, 'error')
+  assert.match(notices[0].text, /offline/)
 })

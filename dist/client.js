@@ -30,6 +30,13 @@ window.__ModuleLoader__.load({
         infiniteAttemptsHint: 'When the fallback chain is exhausted, wrap back to the main model. Turn OFF to stop after the last fallback has also failed.',
         reviveOnMaxTokens: 'Revive on max-tokens?',
         reviveOnMaxTokensHint: 'When a reply ends because it hit the output token limit (max-tokens), send a continuation on the current model. This is not counted as a failure and never switches the model. Default ON.',
+        restoreInterruptedOnStartup: 'Restore interrupted sessions on startup',
+        restoreInterruptedOnStartupHint: 'When DSH starts, continue root sessions that had autoresume ON and were cut off by the restart. OFF by default. Root sessions only, not subagents.',
+        subagentLabel: 'Auto-resume',
+        subagentDescription: 'Enable, disable or check autoresume for this subagent',
+        optionOn: 'Turn ON',
+        optionOff: 'Turn OFF',
+        optionStatus: 'Show status',
         fallbackModels: 'Fallback models (in order)',
         fallbackModelsHint: 'When the chain wraps around, the cycle returns to the main model it started from. Each visit gets a fresh threshold of attempts.',
         fallbackEmpty: 'No fallback models configured. With infinite attempts ON, the plugin just sends “continue” on the current model forever.',
@@ -86,6 +93,13 @@ window.__ModuleLoader__.load({
         infiniteAttemptsHint: 'Когда резервная цепочка исчерпана, цикл возвращается к основной модели. ВЫКЛ — остановиться после последней резервной.',
         reviveOnMaxTokens: 'Возрождать при max-tokens?',
         reviveOnMaxTokensHint: 'Если ответ оборвался по лимиту токенов (max-tokens), отправить продолжение на текущей модели. Это не считается сбоем и не переключает модель. По умолчанию ВКЛ.',
+        restoreInterruptedOnStartup: 'Восстанавливать прерванные сессии при запуске',
+        restoreInterruptedOnStartupHint: 'При запуске DSH продолжать корневые сессии, где autoresume был ВКЛ и ход был прерван перезапуском. По умолчанию ВЫКЛ. Только корневые сессии, не субагенты.',
+        subagentLabel: 'Автопродолжение',
+        subagentDescription: 'Включить, выключить или проверить autoresume у этого субагента',
+        optionOn: 'Включить',
+        optionOff: 'Выключить',
+        optionStatus: 'Показать статус',
         fallbackModels: 'Резервные модели (по порядку)',
         fallbackModelsHint: 'При замыкании цикла он возвращается к основной модели, с которой началось переключение. Каждый заход снова получает свежий порог попыток.',
         fallbackEmpty: 'Резервные модели не заданы. При включённых бесконечных попытках плагин просто отправляет «continue» на текущей модели.',
@@ -238,6 +252,7 @@ window.__ModuleLoader__.load({
       failureWindowMinutes: String(value?.failureWindowMinutes ?? 15),
       infiniteAttempts: value?.infiniteAttempts !== false,
       reviveOnMaxTokens: value?.reviveOnMaxTokens !== false,
+      restoreInterruptedOnStartup: value?.restoreInterruptedOnStartup === true,
       fallbackModels: Array.isArray(value?.fallbackModels) ? value.fallbackModels.map(normalizeFallback) : [],
     })
 
@@ -282,6 +297,7 @@ window.__ModuleLoader__.load({
       }, [
         value?.defaultEnabled, value?.delayMs, value?.continueText, value?.failureThreshold,
         value?.failureWindowMinutes, value?.infiniteAttempts, value?.reviveOnMaxTokens, JSON.stringify(value?.fallbackModels ?? []),
+        value?.restoreInterruptedOnStartup,
       ])
 
       React.useEffect(() => {
@@ -410,6 +426,7 @@ window.__ModuleLoader__.load({
             failureWindowMinutes: windowMinutes,
             infiniteAttempts: draft.infiniteAttempts !== false,
             reviveOnMaxTokens: draft.reviveOnMaxTokens !== false,
+            restoreInterruptedOnStartup: draft.restoreInterruptedOnStartup === true,
             fallbackModels,
           },
         }
@@ -433,6 +450,7 @@ window.__ModuleLoader__.load({
         if (String(next.failureWindowMinutes) !== String(Number(prev.failureWindowMinutes))) ops.push({ op: 'set', path: ['failureWindowMinutes'], value: next.failureWindowMinutes })
         if (next.infiniteAttempts !== prev.infiniteAttempts) ops.push({ op: 'set', path: ['infiniteAttempts'], value: next.infiniteAttempts })
         if (next.reviveOnMaxTokens !== prev.reviveOnMaxTokens) ops.push({ op: 'set', path: ['reviveOnMaxTokens'], value: next.reviveOnMaxTokens })
+        if (next.restoreInterruptedOnStartup !== prev.restoreInterruptedOnStartup) ops.push({ op: 'set', path: ['restoreInterruptedOnStartup'], value: next.restoreInterruptedOnStartup })
         if (JSON.stringify(next.fallbackModels) !== JSON.stringify(prev.fallbackModels)) ops.push({ op: 'set', path: ['fallbackModels'], value: next.fallbackModels })
         if (ops.length === 0) {
           setDraft(baseline)
@@ -552,6 +570,7 @@ window.__ModuleLoader__.load({
         shortWindow ? h('p', { style: styles.warn }, t('shortWindow')) : null,
         checkbox('infiniteAttempts', 'infiniteAttempts', 'infiniteAttemptsHint'),
         checkbox('reviveOnMaxTokens', 'reviveOnMaxTokens', 'reviveOnMaxTokensHint'),
+        checkbox('restoreInterruptedOnStartup', 'restoreInterruptedOnStartup', 'restoreInterruptedOnStartupHint'),
         h('div', { style: styles.field },
           h('div', { style: styles.label }, t('fallbackModels')),
           h('p', { style: styles.hint }, t('fallbackModelsHint')),
@@ -665,6 +684,67 @@ window.__ModuleLoader__.load({
               if (localeFace === face) localeFace = null
             }
           }, 'dsh-auto-resume: ui locale')
+        })
+        ctx.inject(['commandUi', 'sessions', 'remote'], (scope) => {
+          scope.effect(() => {
+            const commandUi = scope.get('commandUi')
+            const sessions = scope.get('sessions')
+            if (!commandUi || typeof commandUi.register !== 'function') return
+            const isSubagentSession = (session) => {
+              try {
+                return Boolean(sessions && typeof sessions.subagentAddress === 'function'
+                  && session && sessions.subagentAddress(session.sessionId) !== undefined)
+              } catch {
+                return false
+              }
+            }
+            const notify = (sessionId, level, text) => {
+              try {
+                const actx = sessions && typeof sessions.scope === 'function' ? sessions.scope(sessionId) : undefined
+                const conversation = actx && typeof actx.get === 'function' ? actx.get('conversation') : undefined
+                if (conversation && conversation.input && typeof conversation.input.for === 'function') {
+                  conversation.input.for(actx).notify(level, text)
+                }
+              } catch {
+                // The command flow node still shows the result.
+              }
+            }
+            const runCommand = async (session, line) => {
+              try {
+                const remote = scope.get('remote')
+                const commands = remote && remote.commands
+                if (!commands || typeof commands.execute !== 'function') return
+                const response = await commands.execute(session.sessionId, line, [])
+                if (!response || response.ok !== true) {
+                  const error = response && response.error
+                  notify(session.sessionId, 'error', 'autoresume: ' + (error && (error.message || error.code) ? (error.message || error.code) : 'command failed'))
+                } else if (response.value && response.value.result && response.value.result.kind === 'error') {
+                  notify(session.sessionId, 'error', response.value.result.text || 'autoresume failed')
+                }
+              } catch (error) {
+                notify(session.sessionId, 'error', 'autoresume: ' + (error && error.message ? error.message : String(error)))
+              }
+            }
+            return commandUi.register({
+              name: 'autoresume',
+              label: () => t('subagentLabel'),
+              description: () => t('subagentDescription'),
+              available: (session) => isSubagentSession(session),
+              ui: {
+                kind: 'popupSelect',
+                options: async () => [
+                  { id: 'on', label: t('optionOn') },
+                  { id: 'off', label: t('optionOff') },
+                  { id: 'status', label: t('optionStatus') },
+                ],
+                onSelect: async (option, session) => {
+                  const lines = { on: '/autoresume on', off: '/autoresume off', status: '/autoresume status' }
+                  const line = option && lines[option.id]
+                  if (line) await runCommand(session, line)
+                },
+              },
+            })
+          }, 'dsh-auto-resume: subagent command')
         })
         ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',

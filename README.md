@@ -10,7 +10,10 @@ fails or ends with `max-tokens` and nobody has sent a new message, it waits, the
 (`continue` by default) or re-arms an active goal. After a configurable
 number of consecutive failures it switches the session to the next model from your fallback list, and
 can cycle back to the main model when the list runs out. Explicit toggles are saved per chat, and
-managed in-process subagents inherit the setting from the root chat.
+managed in-process subagents inherit the setting from the root chat. If a message was queued while the
+agent was still running and the turn then fails, the plugin sends its continuation first and re-queues
+the parked message so it runs right after. Recovery of interrupted root chats after a DSH restart is
+available as an opt-in setting (off by default).
 
 This is an unofficial community plugin. It is not affiliated with DeepSeek.
 
@@ -24,6 +27,10 @@ This is an unofficial community plugin. It is not affiliated with DeepSeek.
 
 The default for a chat without an explicit saved choice is the global `defaultEnabled` setting, which
 is **OFF** by default.
+
+In a subagent chat the Web UI hides host slash commands. Type `/autoresume` (bare, without arguments)
+there to open a small popup with **On / Off / Status**; it runs the same host command for that child
+session. Only continuable in-process subagents have a normal composer.
 
 ## Install
 
@@ -63,6 +70,18 @@ It never retries the failed model request itself and has no backoff: each reviva
 `delayMs`. A permanently failing chat is revived once per delay until it is switched off or the
 fallback chain is exhausted with `infiniteAttempts` disabled.
 
+### Messages queued while the agent is working
+
+If you send a message while the agent is still running, DSH puts it in the agent's inbox (next-turn for
+`followup`, next-step for `steer`). When that turn then fails, stock DSH leaves the queued input parked
+and never wakes it. With auto-resume **ON**, after `delayMs` the plugin snapshots and removes everything
+parked in both queues, sends its `continueText` follow-up, and then re-queues the saved messages:
+next-step messages through `agent.steer`, next-turn messages through `agent.followup`, preserving their
+order and message objects (same id, content and source). The continuation runs first; the re-queued
+messages are then claimed by the following turns of the repaired session. If the continuation fails
+again, the saved messages are parked and restored again on the next revival, so they are not lost.
+With auto-resume **OFF** the inbox is left completely untouched (stock DSH behaviour).
+
 A reply cut off by the model's output token limit ends its turn normally with reason `max-tokens`; it is
 not an `agent/error` and is never counted as a failure. With `reviveOnMaxTokens` enabled (the default),
 the same single `continue` follow-up is sent after `delayMs` on the **current** model — no streak
@@ -86,6 +105,7 @@ volatile config; saving updates the running plugin in place, without restarting 
 | `failureWindowMinutes` | `15` | `0` = no window. If more than this many minutes pass between failures, the streak restarts at 1. |
 | `infiniteAttempts` | `true` | When the chain is exhausted, wrap back to the anchor model. OFF stops after the last fallback also failed. |
 | `reviveOnMaxTokens` | `true` | Send a continuation when a reply ends with `max-tokens` (output token limit reached). Not a failure: never increments the streak and never switches models. OFF leaves cut-off turns untouched while the chat stays ON. |
+| `restoreInterruptedOnStartup` | `false` | Opt-in recovery after a DSH/plugin restart: revive enabled root sessions whose latest turn was interrupted. See [Restart recovery](#restart-recovery-opt-in). |
 | `fallbackModels` | `[]` | Ordered list of `{ provider, model, reasoningEffort? }` routes. |
 
 The fallback editor supports adding routes from the live model catalog (grouped by provider, with
@@ -102,8 +122,9 @@ marked with a warning.
 - A successful `turn/end` (`completed` or `max-tokens`) resets the streak and clears `stopped`. Aborted,
   interrupted and failed turns do not reset it.
 - After `delayMs` the plugin waits for the agent to become idle. If no foreign message arrived in the
-  meantime, the inbox is empty, and the agent is still live and enabled, it revives as described in
-  [Usage](#usage).
+  meantime and the agent is still live and enabled, it revives as described in [Usage](#usage). For an
+  error revival, messages that were already parked in the inbox are snapshotted, removed, and re-queued
+  after the continuation (see [Messages queued while the agent is working](#messages-queued-while-the-agent-is-working)).
 
 ### Output-limit cut-offs (max-tokens)
 
@@ -142,7 +163,9 @@ marked with a warning.
 
 - Any non-plugin message inserted into the agent's inbox while a revival is pending — during the delay,
   while waiting for idle, or during the subagent hold — cancels that pending revival and any pending
-  model switch. The plugin's own message id is never treated as human activity.
+  model switch. The plugin's own message id is never treated as human activity. Messages that were
+  already parked in the inbox when the error happened do not cancel anything: the error revival parks
+  and re-queues them after its continuation.
 - A foreign message cancels only the pending revival. It does not reset the failure streak or clear
   `stopped`; the chat stays ON.
 - `/autoresume off` cancels a pending revival and saves OFF. Deliberate cancellation of a running turn
@@ -158,6 +181,28 @@ names matching `/^[a-z][a-z0-9_]*$/`. If storage cannot be opened, the plugin wa
 in-memory toggles plus the live `defaultEnabled` value. Failover state (streak, anchor, `stopped`) is
 in-process only; the applied model choice itself persists in the session log.
 
+While a root session (not a subagent) is enabled, the plugin also keeps a running marker in domain
+`dsh_auto_resume_running`, table `running`, keyed by root session id, value `{ updatedAt }`. The marker
+is written on `turn/start` when the effective toggle is ON, kept across failed/max-tokens turns and an
+`aborted` turn with reason `disposed`, and cleared on completed turns and when the session is disabled.
+Subagent sessions are never marked. Markers only drive the opt-in startup recovery below.
+
+### Restart recovery (opt-in)
+
+`restoreInterruptedOnStartup` is **OFF** by default. Explicit toggles and running markers still survive
+plugin reloads and DSH restarts, so `/autoresume status` keeps showing the saved ON/OFF state, but
+nothing is auto-resumed after a restart unless this setting is enabled.
+
+With it ON, the plugin scans the running markers once its storage is ready (and again whenever the
+setting is turned ON live). It skips sessions that are no longer effectively enabled or are currently
+running, resolves each remaining root session through the host `sessionController.resolveAgent`, checks
+that the session's latest turn was interrupted (`interrupted`, `error`, `max-tokens`, or `aborted` with
+reason `disposed`), then schedules a revive after `delayMs`: the continuation is sent on the current
+model, an active disarmed goal is re-armed, and the restart revive is not counted as a failure (no
+streak increment, no fallback switch). Subagent sessions are not marked and are not restored this way;
+an interrupted child is left to its parent. Failover bookkeeping (streak, anchor, `stopped`) starts
+fresh after a restart; the applied model selection itself is in the session log.
+
 ### Subagents
 
 Managed in-process subagents (`ctx.subagents` / the in-process spawn provider) are supported:
@@ -166,7 +211,9 @@ Managed in-process subagents (`ctx.subagents` / the in-process spawn provider) a
   subagent tree root (including the global `defaultEnabled`). `/autoresume on` in the root makes failing
   children revive.
 - **Per-child override.** `/autoresume on` or `/autoresume off` run in a child chat is explicit for that
-  child and saved, winning over the root's toggle.
+  child and saved, winning over the root's toggle. In the Web UI, type `/autoresume` without arguments
+  in the child chat and pick On / Off / Status from the popup; the host command is executed for that
+  child session even though host slash commands are hidden for subagents.
 - **Staying alive until the revival.** A failed local child is normally settled and disposed by the
   subagent manager as soon as it becomes idle. The plugin claims a maintenance slot for an eligible
   failed child at its running→idle transition (before the manager's settlement pass) and holds it for
@@ -186,7 +233,9 @@ are not resident local Agents and cannot be revived.
 
 Install the new version the same way as the first install (remove and add it again if your `dsh` has no
 update command), then restart `dsh`. Explicit saved toggles survive plugin reloads and DSH restarts;
-failover bookkeeping starts fresh after a restart.
+running markers survive too; failover bookkeeping starts fresh after a restart. With
+`restoreInterruptedOnStartup` OFF nothing is resumed at startup; turn it ON to revive interrupted
+enabled root sessions automatically.
 
 ## Disable or remove
 
@@ -206,7 +255,12 @@ dsh plugin --profile web remove @korosu/dsh-auto-resume
 ## Limits
 
 - Explicit toggles are durable across plugin reloads/HMR and DSH restarts. Failover bookkeeping is
-  in-process; the applied model selection persists in the session.
+  in-process; the applied model selection persists in the session. Startup recovery of interrupted
+  sessions is opt-in (`restoreInterruptedOnStartup: false` by default) and applies to root sessions only;
+  it needs the host `sessionController` service and working marker storage.
+- Re-queuing parked messages relies on the host's public inbox removal (`inbox.remove`), `agent.steer`
+  and `agent.followup`. If restoring one fails, the plugin warns and tries to append it back to its
+  original queue.
 - No model-request retries and no backoff. With `infiniteAttempts: true` a permanently failing chat is
   revived once per `delayMs` until switched off; with it OFF the chain stops after the configured
   attempts.
@@ -245,7 +299,8 @@ Harness repository. Set `DSH_SOURCE_CHECKOUT` to its root (the directory contain
 a `DeepSeekHarness/deepseek-harness` or `github/DeepSeekHarness/deepseek-harness` checkout next to this
 package or its parent directories. It uses an in-memory scripted model adapter and never calls a real
 provider or touches your profile or persisted sessions; subagent tests use a throwaway JSONL persistence
-root and the storage test a throwaway JSON storage root under the OS temp directory. Headless client
+root and storage/restart-recovery tests use throwaway JSON storage and JSONL session roots under the OS
+temp directory. Headless client
 tests exercise the browser bundle with a minimal hook runtime; they do not render CSS — visual
 verification needs the running Web GUI.
 

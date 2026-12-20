@@ -69,6 +69,10 @@ export const Config = z.object({
     .default(true)
     .description('Возобновлять ход после обрезки ответа по лимиту токенов (turn/end max-tokens): отправить продолжение на текущей модели. Не считается сбоем для порога и резервных моделей.')
     .volatile(),
+  restoreInterruptedOnStartup: z.boolean()
+    .default(false)
+    .description('При запуске DSH автоматически продолжать корневые сессии с включённым autoresume, прерванные перезапуском (по умолчанию выключено).')
+    .volatile(),
   fallbackModels: z.array(z.object({
     provider: z.string().required().description('Провайдер (id из каталога).'),
     model: z.string().required().description('Модель.'),
@@ -87,6 +91,7 @@ interface ResolvedConfig {
   readonly failureWindowMinutes: number
   readonly infiniteAttempts: boolean
   readonly reviveOnMaxTokens: boolean
+  readonly restoreInterruptedOnStartup: boolean
   readonly fallbackModels: readonly Route[]
 }
 
@@ -107,10 +112,12 @@ interface AgentLike {
   readonly inbox?: {
     readonly nextTurn?: readonly unknown[]
     readonly nextStep?: readonly unknown[]
+    remove?(messageId: string): boolean
   }
   readonly model?: AgentModelLike
   whenIdle(): Promise<void>
   followup(message: unknown): void
+  steer?(message: unknown): void
   runMaintenance?<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T>
 }
 
@@ -145,7 +152,9 @@ interface ToggleRecord {
 
 interface TableLike {
   entries(): IterableIterator<[string, unknown]>
+  get?(key: string): unknown
   put(key: string, value: unknown): Promise<void>
+  delete?(key: string): Promise<boolean>
 }
 
 interface DomainLike {
@@ -184,7 +193,7 @@ interface PendingRevive {
   timer: ReturnType<typeof setTimeout> | undefined
   readonly epoch: number
   /** What scheduled this revive: a real error or a turn cut off by max-tokens. */
-  readonly trigger: 'error' | 'max-tokens'
+  readonly trigger: 'error' | 'max-tokens' | 'restart'
   /** True when the errored agent is a live managed in-process subagent. */
   readonly isChild: boolean
   readonly root?: AgentLike
@@ -194,6 +203,11 @@ interface PendingRevive {
   holdStarted?: boolean
   /** Resolves the hold's delay wait early (human activity, OFF, dispose). */
   cancelWait?: () => void
+}
+
+interface ParkedInput {
+  readonly message: unknown
+  readonly target: 'nextTurn' | 'nextStep'
 }
 
 interface SessionState {
@@ -226,6 +240,8 @@ const DEFAULT_FAILURE_WINDOW_MINUTES = 15
 const SOURCE_KIND = 'dsh-auto-resume'
 const STORAGE_DOMAIN = 'dsh_auto_resume'
 const STORAGE_TABLE = 'toggles'
+const MARKERS_DOMAIN = 'dsh_auto_resume_running'
+const MARKERS_TABLE = 'running'
 
 function readValue(value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
@@ -292,6 +308,8 @@ function resolveConfig(raw: unknown): ResolvedConfig {
   const infiniteAttempts = infiniteValue !== false
   const reviveOnMaxTokensValue = readValue(input.reviveOnMaxTokens)
   const reviveOnMaxTokens = reviveOnMaxTokensValue !== false
+  const restoreInterruptedValue = readValue(input.restoreInterruptedOnStartup)
+  const restoreInterruptedOnStartup = restoreInterruptedValue === true
   const defaultEnabledValue = readValue(input.defaultEnabled)
   const defaultEnabled = defaultEnabledValue === true
   const fallbackValue = readValue(input.fallbackModels)
@@ -310,6 +328,7 @@ function resolveConfig(raw: unknown): ResolvedConfig {
     failureWindowMinutes,
     infiniteAttempts,
     reviveOnMaxTokens,
+    restoreInterruptedOnStartup,
     fallbackModels,
   }
 }
@@ -355,6 +374,17 @@ const toggleValueSchema = {
   },
 }
 
+const markerValueSchema = {
+  parse(raw: unknown): { updatedAt: number } {
+    if (raw !== null && typeof raw === 'object') {
+      const record = raw as Record<string, unknown>
+      const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0
+      return { updatedAt }
+    }
+    throw new Error('invalid dsh-auto-resume running marker')
+  },
+}
+
 function buildCycle(anchor: Route, fallbacks: readonly Route[]): Route[] {
   const cycle: Route[] = []
   const seen = new Set<string>()
@@ -375,6 +405,10 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   const persisted = new Map<string, ToggleRecord>()
   let domain: DomainLike | undefined
   let table: TableLike | undefined
+  let markerDomain: DomainLike | undefined
+  let markers: TableLike | undefined
+  const markerDesired = new Map<string, boolean>()
+  let markerWrites: Promise<void> = Promise.resolve()
   let disposed = false
   let readyDone = false
   const queuedEvents: Array<() => void> = []
@@ -466,6 +500,90 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     cancelWait?.()
   }
 
+  /**
+   * Persist (or clear) the "this root session has unfinished autoresume work"
+   * marker. Writes are chained so a later clear cannot overtake an earlier
+   * mark; failures are contained and retried on the next state change.
+   */
+  const setMarker = (sessionId: string, on: boolean): void => {
+    if (!markers) return
+    const current = markerDesired.get(sessionId) === true
+    if (current === on) return
+    markerDesired.set(sessionId, on)
+    const targetTable = markers
+    markerWrites = markerWrites.then(async () => {
+      if (on) await targetTable.put(sessionId, { updatedAt: Date.now() })
+      else if (typeof targetTable.delete === 'function') await targetTable.delete(sessionId)
+    }).catch((error: unknown) => {
+      warn('could not persist the autoresume running marker', error)
+      if (markerDesired.get(sessionId) === on) markerDesired.delete(sessionId)
+    })
+  }
+
+  const sessionAutoEnabled = (sessionId: string): boolean => {
+    const agent = liveAgentById(sessionId)
+    if (agent) return effectiveEnabled(agent)
+    const saved = persisted.get(sessionId)
+    if (saved) return saved.enabled
+    return cfg().defaultEnabled
+  }
+
+  /**
+   * Snapshot and remove everything parked in the inbox (both queues) so that
+   * the synthetic continuation is the only input claimed by the revived turn.
+   * Messages are returned in restore order: next-step (steer) first, then
+   * next-turn follow-ups. The caller re-queues them after sending continue.
+   */
+  const parkQueuedInput = (agent: AgentLike, state: SessionState): ParkedInput[] => {
+    const parked: ParkedInput[] = []
+    const inbox = agent.inbox
+    const remove = inbox && typeof inbox.remove === 'function' ? inbox.remove.bind(inbox) : undefined
+    if (!inbox || !remove) return parked
+    for (const target of ['nextStep', 'nextTurn'] as const) {
+      let items: readonly unknown[] | undefined
+      try {
+        items = target === 'nextStep' ? inbox.nextStep : inbox.nextTurn
+      } catch {
+        items = undefined
+      }
+      if (!Array.isArray(items)) continue
+      for (const message of [...items]) {
+        const id = message !== null && typeof message === 'object' ? (message as { id?: unknown }).id : undefined
+        if (typeof id !== 'string') continue
+        let removed = false
+        try {
+          removed = remove(id) === true
+        } catch (error) {
+          warn('could not remove a queued message before reviving', error)
+        }
+        if (!removed) continue
+        if (state.ownIds.has(id)) {
+          state.ownIds.delete(id)
+          continue
+        }
+        parked.push({ message, target })
+      }
+    }
+    return parked
+  }
+
+  const restoreParkedInput = (agent: AgentLike, parked: readonly ParkedInput[]): void => {
+    for (const item of parked) {
+      try {
+        if (item.target === 'nextStep' && typeof agent.steer === 'function') agent.steer(item.message)
+        else agent.followup(item.message)
+      } catch (error) {
+        warn('could not re-queue a parked message after revival; keeping it in the inbox', error)
+        try {
+          const inbox = agent.inbox as { append?: (target: 'nextTurn' | 'nextStep', message: unknown) => void } | undefined
+          inbox?.append?.(item.target, item.message)
+        } catch {
+          // The original failure is already reported.
+        }
+      }
+    }
+  }
+
   const isLiveAgent = (agent: AgentLike): boolean => {
     if (disposed) return false
     try {
@@ -516,6 +634,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   const effectiveEnabled = (agent: AgentLike, knownRoot?: AgentLike): boolean => {
     const own = states.get(agent.id)
     if (own?.explicit) return own.enabled
+    const saved = persisted.get(agent.id)
+    if (saved) return saved.enabled
     const root = knownRoot ?? managedRoot(agent)
     if (root !== undefined) return effectiveEnabled(root)
     return cfg().defaultEnabled
@@ -641,11 +761,11 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     }
   }
 
-  const stillWanted = (agent: AgentLike, state: SessionState, token: PendingRevive, signal?: AbortSignal): boolean => {
+  const stillWanted = (agent: AgentLike, state: SessionState, token: PendingRevive, signal?: AbortSignal, allowQueued = false): boolean => {
     if (signal?.aborted || disposed) return false
     if (state.pending !== token || token.epoch !== state.epoch) return false
     if (!effectiveEnabled(agent, token.isChild ? token.root : undefined)) return false
-    if (hasQueuedInput(agent)) return false
+    if (!allowQueued && hasQueuedInput(agent)) return false
     if (!isLiveAgent(agent)) return false
     return true
   }
@@ -664,6 +784,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     if (!anchor) {
       if (!config.infiniteAttempts) {
         state.stopped = true
+        setMarker(agent.id, false)
         return 'stopped'
       }
       state.streak = 0
@@ -690,6 +811,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     if (indexes.length === 0) {
       if (!config.infiniteAttempts && current !== undefined) {
         state.stopped = true
+        setMarker(agent.id, false)
         return 'stopped'
       }
       state.streak = 0
@@ -698,7 +820,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     const llm = llmService()
     let attempted = 0
     for (const index of indexes) {
-      if (!stillWanted(agent, state, token, signal)) return 'none'
+      if (!stillWanted(agent, state, token, signal, true)) return 'none'
       const candidate = cycle[index]
       attempted += 1
       if (!llm) {
@@ -712,7 +834,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         warn(`skipping unavailable fallback model ${routeLabel(candidate)}`, error)
         continue
       }
-      if (!stillWanted(agent, state, token, signal)) return 'none'
+      if (!stillWanted(agent, state, token, signal, true)) return 'none'
       const selection = normalizeRoute(resolved) ?? candidate
       const applied = await applyRouteSelection(agent, state, selection, token.isChild)
       if (!applied) {
@@ -734,6 +856,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     }
     if (!config.infiniteAttempts) {
       state.stopped = true
+      setMarker(agent.id, false)
       return 'stopped'
     }
     state.streak = 0
@@ -761,12 +884,14 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       if (state.pending === token) state.pending = undefined
       return
     }
-    const maxTokensOnly = token.trigger === 'max-tokens' && state.streak === 0 && !state.stopped
+    const maxTokensOnly = (token.trigger === 'max-tokens' || token.trigger === 'restart')
+      && state.streak === 0 && !state.stopped
     if (!maxTokensOnly && state.stopped) {
       if (state.pending === token) state.pending = undefined
       return
     }
-    if (hasQueuedInput(agent)) {
+    const allowQueued = token.trigger !== 'max-tokens'
+    if (!allowQueued && hasQueuedInput(agent)) {
       if (state.pending === token) state.pending = undefined
       return
     }
@@ -785,18 +910,19 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       if (state.pending !== token) return
       if (outcome === 'stopped' || state.stopped) {
         state.pending = undefined
+        if (state.stopped) setMarker(agent.id, false)
         return
       }
-      if (signal?.aborted || disposed || token.epoch !== state.epoch
-        || !effectiveEnabled(agent, token.isChild ? token.root : undefined)
-        || hasQueuedInput(agent) || !isLiveAgent(agent)) {
+      if (!stillWanted(agent, state, token, signal, allowQueued)) {
         if (state.pending === token) state.pending = undefined
         return
       }
     }
     state.pending = undefined
+    const parked = allowQueued ? parkQueuedInput(agent, state) : []
     rearmGoal(agent)
     sendContinue(agent, state)
+    if (parked.length > 0) restoreParkedInput(agent, parked)
   }
 
   const revive = async (agent: AgentLike, state: SessionState, token: PendingRevive): Promise<void> => {
@@ -892,7 +1018,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    * hold is started as soon as the agent reports idle (or immediately if it
    * already does).
    */
-  const scheduleRevive = (agent: AgentLike, state: SessionState, trigger: 'error' | 'max-tokens'): void => {
+  const scheduleRevive = (agent: AgentLike, state: SessionState, trigger: 'error' | 'max-tokens' | 'restart'): void => {
     const root = managedRoot(agent)
     const isChild = root !== undefined
     const token: PendingRevive = {
@@ -946,9 +1072,6 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     }
     if (state.pending !== undefined) return
     if (!enabled || state.stopped) return
-    // Queued work will wake the agent on its own; if that work fails, a new
-    // error event decides again.
-    if (hasQueuedInput(agent)) return
     scheduleRevive(agent, state, 'error')
   }
 
@@ -997,6 +1120,21 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   const onSessionEvent = (session: any, event: any): void => {
     const id = session?.id
     if (typeof id !== 'string' || !event || typeof event.type !== 'string') return
+    if (session?.header?.origin !== 'subagent') {
+      if (event.type === 'turn/start') {
+        setMarker(id, sessionAutoEnabled(id))
+      } else if (event.type === 'turn/end') {
+        const reason = event.data?.reason
+        const kind = reason?.kind
+        const enabled = sessionAutoEnabled(id)
+        const stopped = states.get(id)?.stopped === true
+        let keep = false
+        if (kind === 'error') keep = enabled && !stopped
+        else if (kind === 'max-tokens') keep = enabled && cfg().reviveOnMaxTokens && !stopped
+        else if (kind === 'aborted') keep = enabled && reason?.reason?.kind === 'disposed'
+        setMarker(id, keep)
+      }
+    }
     if (event.type === 'turn/end') {
       const kind = event.data?.reason?.kind
       let state = states.get(id)
@@ -1041,6 +1179,93 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     }
   }
 
+  /** Whether a restored session's latest turn was cut off and needs a continuation. */
+  const isInterruptedSession = (session: any): boolean => {
+    try {
+      const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+      if (!Array.isArray(events)) return false
+      for (let index = events.length - 1; index >= 0; index--) {
+        const event = events[index]
+        if (!event || typeof event.type !== 'string') continue
+        if (event.type === 'turn/start') return true
+        if (event.type !== 'turn/end') continue
+        const reason = event.data?.reason
+        const kind = reason?.kind
+        if (kind === 'interrupted' || kind === 'error' || kind === 'max-tokens') return true
+        if (kind === 'aborted' && reason?.reason?.kind === 'disposed') return true
+        return false
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Optional startup recovery (restoreInterruptedOnStartup, default OFF).
+   * Resolves only sessions that carry our marker (i.e. had autoresume ON while
+   * a turn was open or a revival was pending) and whose latest turn was cut
+   * off; ordinary root sessions only, never managed subagents.
+   */
+  const scanInterruptedSessions = async (): Promise<void> => {
+    const controller = (() => {
+      try {
+        return typeof ctx.get === 'function' ? ctx.get('sessionController') as { resolveAgent?: (id: string) => Promise<unknown> } | undefined : undefined
+      } catch {
+        return undefined
+      }
+    })()
+    if (!controller || typeof controller.resolveAgent !== 'function') return
+    const ids: string[] = []
+    for (const [id, marked] of markerDesired) {
+      if (marked === true) ids.push(id)
+    }
+    if (ids.length === 0) return
+    const run = async (): Promise<void> => {
+      for (const id of ids) {
+        if (disposed || markerDesired.get(id) !== true) continue
+        if (!sessionAutoEnabled(id)) {
+          setMarker(id, false)
+          continue
+        }
+        const existing = liveAgentById(id)
+        if (existing && existing.status === 'running') continue
+        let resolved: unknown
+        try {
+          resolved = await controller.resolveAgent!(id)
+        } catch (error) {
+          warn(`could not restore session ${id} for autoresume`, error)
+          continue
+        }
+        if (disposed) return
+        const record = resolved !== null && typeof resolved === 'object' ? resolved as Record<string, unknown> : undefined
+        const agent = record && 'agent' in record ? record.agent : undefined
+        if (!isAgentLike(agent)) {
+          const failure = record?.error as { code?: unknown } | undefined
+          if (failure?.code === 'session/not-found') setMarker(id, false)
+          else warn(`could not restore session ${id} for autoresume`, failure)
+          continue
+        }
+        if (agent.status === 'running') continue
+        if (!effectiveEnabled(agent)) continue
+        if (!isInterruptedSession((agent as any).session)) {
+          setMarker(id, false)
+          continue
+        }
+        const state = getState(agent.id)
+        if (state.pending !== undefined) continue
+        scheduleRevive(agent, state, 'restart')
+      }
+    }
+    try {
+      const agentsService = typeof ctx.get === 'function' ? ctx.get('agents') as { withoutInitiator?: <T>(job: () => Promise<T>) => Promise<T> } | undefined : undefined
+      if (agentsService && typeof agentsService.withoutInitiator === 'function') await agentsService.withoutInitiator(run)
+      else await run()
+    } catch (error) {
+      warn('startup scan for interrupted sessions failed', error)
+    }
+  }
+
   const statusText = (agent: AgentLike): string => {
     const config = cfg()
     const state = getState(agent.id)
@@ -1082,6 +1307,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         state.epoch += 1
         cancelPending(state)
       }
+      if (agent.status === 'running') setMarker(agent.id, true)
       await persistToggle(agent.id, true)
       return { kind: 'success', text: `autoresume: ON (${persisted.has(agent.id) ? 'explicit, saved' : 'explicit'})` }
     }
@@ -1096,6 +1322,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       state.currentIndex = 0
       state.epoch += 1
       cancelPending(state)
+      setMarker(agent.id, false)
       // Switching a tree root OFF also cancels revives that its managed
       // children only inherited from it (explicit child toggles are kept).
       if (wasEnabled) {
@@ -1158,6 +1385,35 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       }
     } catch (error) {
       warn('could not open toggle storage; explicit toggles are not durable and defaults stay live', error)
+      return
+    }
+    try {
+      const facility = typeof ctx.get === 'function'
+        ? ctx.get('storageDomain') as { open?: (spec: unknown) => Promise<DomainLike> } | undefined
+        : undefined
+      if (!facility || typeof facility.open !== 'function') return
+      const openedMarkers = await facility.open({
+        name: MARKERS_DOMAIN,
+        version: 1,
+        tables: { [MARKERS_TABLE]: { valueSchema: markerValueSchema } },
+      })
+      if (disposed) {
+        try { await openedMarkers.close() } catch { /* ignore */ }
+        return
+      }
+      markerDomain = openedMarkers
+      const openedMarkersTable = openedMarkers.table(MARKERS_TABLE)
+      for (const [id, value] of openedMarkersTable.entries()) {
+        try {
+          markerValueSchema.parse(value)
+          markerDesired.set(id, true)
+        } catch (error) {
+          warn('ignoring an invalid stored autoresume running marker', error)
+        }
+      }
+      markers = openedMarkersTable
+    } catch (error) {
+      warn('could not open running-marker storage; optional startup recovery is unavailable', error)
     }
   }
 
@@ -1184,6 +1440,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     ready = initStorage().finally(() => {
       readyDone = true
       flushQueued()
+      if (cfg().restoreInterruptedOnStartup) void scanInterruptedSessions()
     })
   } else {
     ready = Promise.resolve()
@@ -1193,6 +1450,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   warnIfWindowTooShort(cfg())
   let lastDefaultEnabled = cfg().defaultEnabled
   let lastReviveOnMaxTokens = cfg().reviveOnMaxTokens
+  let lastRestoreInterruptedOnStartup = cfg().restoreInterruptedOnStartup
 
   ctx.on('internal/update', (nextConfig: unknown, next: unknown) => {
     try {
@@ -1220,6 +1478,13 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
             }
           }
         }
+      }
+      for (const [id, marked] of [...markerDesired]) {
+        if (marked && !sessionAutoEnabled(id)) setMarker(id, false)
+      }
+      if (lastRestoreInterruptedOnStartup !== config.restoreInterruptedOnStartup) {
+        lastRestoreInterruptedOnStartup = config.restoreInterruptedOnStartup
+        if (config.restoreInterruptedOnStartup) void scanInterruptedSessions()
       }
     } catch (error) {
       warn('configuration update handling failed', error)
@@ -1252,9 +1517,22 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       const opened = domain
       domain = undefined
       table = undefined
-      if (opened) {
-        void Promise.resolve(opened.close()).catch((error: unknown) => warn('could not close toggle storage', error))
-      }
+      const openedMarkers = markerDomain
+      markerDomain = undefined
+      markers = undefined
+      return (async () => {
+        try {
+          await markerWrites
+        } catch {
+          // Marker write failures are reported where they happen.
+        }
+        if (openedMarkers) {
+          try { await openedMarkers.close() } catch (error) { warn('could not close running-marker storage', error) }
+        }
+        if (opened) {
+          try { await opened.close() } catch (error) { warn('could not close toggle storage', error) }
+        }
+      })()
     })
   }
 }

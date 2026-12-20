@@ -1020,3 +1020,169 @@ test('max-tokens: a human prompt to a held child cancels the pending continuatio
     await cleanup()
   }
 })
+
+test('parked input: a human message queued while the agent runs is re-queued after the revival continue', async () => {
+  const gate = deferred()
+  const { ctx, agent, adapter, inserted } = await setup({
+    script: [
+      { gate: gate.promise, error: new Error('provider down') },
+      textResponse('auto continued'),
+      textResponse('human answered'),
+    ],
+    delayMs: 40,
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    agent.followup(human('first'))
+    await until(() => adapter.requests.length === 1, { label: 'first request' })
+    const queued = human('queued human')
+    agent.followup(queued)
+    assert.equal(agent.inbox.nextTurn.length, 1)
+    gate.resolve()
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle', { label: 'continue then parked human turn' })
+    const texts = request => request.messages.flatMap(message => message.content.filter(block => block.type === 'text').map(block => block.text))
+    assert.ok(texts(adapter.requests[1]).includes('continue'))
+    assert.ok(texts(adapter.requests[2]).includes('queued human'))
+    assert.equal(ownMessages(inserted).length, 1)
+    assert.equal(inserted.at(-1).id, queued.id)
+    assert.equal(agent.inbox.nextTurn.length, 0)
+    assert.equal(agent.inbox.nextStep.length, 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('parked input: with autoresume OFF the queued human message stays parked after a failure', async () => {
+  const gate = deferred()
+  const { ctx, agent, adapter, inserted } = await setup({
+    script: [{ gate: gate.promise, error: new Error('provider down') }],
+    delayMs: 40,
+  })
+  try {
+    agent.followup(human('first'))
+    await until(() => adapter.requests.length === 1, { label: 'first request' })
+    const queued = human('queued human')
+    agent.followup(queued)
+    gate.resolve()
+    await until(() => agent.status === 'idle', { label: 'failed turn idle' })
+    await sleep(200)
+    assert.equal(adapter.requests.length, 1)
+    assert.equal(agent.inbox.nextTurn.length, 1)
+    assert.equal(agent.inbox.nextTurn[0].id, queued.id)
+    assert.equal(ownMessages(inserted).length, 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('parked input: a human message queued for a running child is re-queued after the inherited revival continue', async () => {
+  const gate = deferred()
+  const { ctx, parent, adapter, inserted, cleanup } = await setupSubagents({
+    script: [
+      { gate: gate.promise, error: new Error('child down') },
+      textResponse('child auto continued'),
+      textResponse('child human answered'),
+    ],
+    delayMs: 60,
+  })
+  try {
+    await slash(ctx, parent, '/autoresume on')
+    const { activation, childId } = await spawnChild(ctx, parent)
+    await until(() => adapter.requests.length === 1, { label: 'child first request' })
+    await ctx.subagents.prompt({
+      requestId: `queued-${randomUUID()}`,
+      childSessionId: childId,
+      delivery: 'queue',
+      content: [{ type: 'text', text: 'queued child human' }],
+    }, new AbortController().signal)
+    gate.resolve()
+    const result = await activation.result
+    assert.equal(result.stopReason, 'completed')
+    assert.equal(adapter.requests.length, 3)
+    const texts = request => request.messages.flatMap(message => message.content.filter(block => block.type === 'text').map(block => block.text))
+    assert.ok(texts(adapter.requests[1]).includes('continue'))
+    assert.ok(texts(adapter.requests[2]).includes('queued child human'))
+    assert.equal(ownMessages(messagesFor(inserted, childId)).length, 1)
+  } finally {
+    await cleanup()
+  }
+})
+
+test('startup restore: an explicitly enabled root session interrupted by a restart is revived only when restoreInterruptedOnStartup is ON', async () => {
+  const { default: Storage } = await import(moduleUrl('packages/storage/storage/lib/index.js'))
+  const storageJson = await import(moduleUrl('packages/storage/storage-json/lib/index.js'))
+  const storageDomain = await import(moduleUrl('packages/storage/storage-domain/lib/index.js'))
+  const sessionsRoot = mkdtempSync(path.join(tmpdir(), 'dsh-auto-resume-restart-sessions-'))
+  const storageRoot = mkdtempSync(path.join(tmpdir(), 'dsh-auto-resume-restart-storage-'))
+  const agentId = `auto-resume-restart-${randomUUID()}`
+
+  class SessionControllerFixture extends Service {
+    static inject = ['agentLoop']
+
+    constructor(ctx) {
+      super(ctx, 'sessionController')
+    }
+
+    async resolveAgent(sessionId) {
+      try {
+        const handle = await this.ctx.agentLoop.resume(this.ctx, { resumeSessionId: sessionId })
+        return { agent: handle.agent }
+      } catch (error) {
+        return { error: { code: 'resume-failed', message: String(error && error.message ? error.message : error) } }
+      }
+    }
+  }
+
+  async function boot(script, config) {
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    await ctx.plugin(storageJson, { root: storageRoot })
+    await ctx.plugin(storageDomain, { backend: 'json' })
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(JsonlSessionPersistence, { root: sessionsRoot })
+    await ctx.plugin(CommandRuntime)
+    await ctx.plugin(AgentLoop, {})
+    await ctx.plugin(SessionControllerFixture)
+    const adapter = new ScriptedAdapter(script)
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const fiber = await ctx.plugin(plugin, { delayMs: 40, ...config })
+    return { ctx, adapter, fiber }
+  }
+
+  try {
+    const first = await boot(['hang'], { defaultEnabled: false })
+    const agent = await first.ctx.agentLoop.create(agentId, { provider: 'mock', model: 'mock' })
+    const on = await slash(first.ctx, agent, '/autoresume on')
+    assert.match(on.text, /ON \(explicit, saved\)/)
+    agent.followup(human('work before restart'))
+    await until(() => first.adapter.requests.length === 1, { label: 'turn to start before restart' })
+    await first.ctx.fiber.dispose()
+
+    // Default OFF: booting again must not auto-restore or auto-continue anything.
+    const second = await boot([textResponse('should not be requested')], {})
+    await sleep(200)
+    assert.equal(second.adapter.requests.length, 0)
+    assert.equal(second.ctx.agents.get(agentId), undefined)
+    await second.ctx.fiber.dispose()
+
+    // ON: the still-present marker resolves the interrupted session and revives it.
+    const third = await boot([textResponse('recovered after restart')], { restoreInterruptedOnStartup: true })
+    await until(() => third.adapter.requests.length === 1, { timeout: 6000, label: 'restart revival request' })
+    const restored = third.ctx.agents.get(agentId)
+    assert.ok(restored)
+    await until(() => restored.status === 'idle', { label: 'restored turn to finish' })
+    const texts = third.adapter.requests[0].messages.flatMap(message => message.content.filter(block => block.type === 'text').map(block => block.text))
+    assert.ok(texts.includes('continue'))
+    await third.ctx.fiber.dispose()
+
+    // The completed recovered turn cleared the marker; a further boot restores nothing.
+    const fourth = await boot([], { restoreInterruptedOnStartup: true })
+    await sleep(200)
+    assert.equal(fourth.adapter.requests.length, 0)
+    assert.equal(fourth.ctx.agents.get(agentId), undefined)
+    await fourth.ctx.fiber.dispose()
+  } finally {
+    rmSync(sessionsRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    rmSync(storageRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})

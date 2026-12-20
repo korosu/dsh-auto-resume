@@ -91,3 +91,36 @@ Original v0.1.0 did **not** work on subagents: the timer-based revive lost a rac
   `npm run test:integration` = 29/29 (6 new max-tokens tests: normal session, toggle OFF, goal
   re-arm, manual cancel, inherited subagent, human prompt to a held child). Scripted adapter only
   (finish reason `{ kind: 'max-tokens' }`), no network.
+
+## v0.4.0 — parked input, durable running markers, startup restore, subagent command popup (2026-12-20)
+
+- **Parked queued input (Q2).** Stock DSH parks `nextTurn`/`nextStep` messages after a failed turn and
+  does not wake them. The plugin no longer skips revival when the inbox is non-empty on `agent/error`:
+  after `delayMs` it snapshots and removes parked messages via `inbox.remove`, sends `continueText`,
+  then re-queues them with `agent.steer` (next-step) and `agent.followup` (next-turn), preserving their
+  order and message objects. A repeated failure parks and restores them again. OFF leaves the inbox
+  untouched. `stillWanted`/`reviveNow` accept queued input for error revivals (not max-tokens).
+- **Running markers.** Root sessions (not `session.header.origin === 'subagent'`) keep a durable marker
+  in storage domain `dsh_auto_resume_running`, table `running`, keyed by root session id, value
+  `{ updatedAt }`. Written on `turn/start` while enabled, kept on failed/max-tokens turns and on
+  `aborted` + reason `disposed`, cleared on completed turns and when disabled. Writes are chained;
+  failures warn and are retried on the next state change. Subagent sessions are never marked.
+- **Opt-in startup restore (Q1).** New volatile `restoreInterruptedOnStartup` boolean, default `false`.
+  When ON, after storage is ready (and whenever the setting flips ON live) the plugin scans markers,
+  skips disabled/running sessions, resolves the rest via `sessionController.resolveAgent`, checks the
+  latest turn is interrupted (`interrupted`/`error`/`max-tokens`/`aborted disposed`), then schedules a
+  `restart` revive: `continueText` on the current model, goal re-arm, no streak increment, no fallback
+  switch. Default OFF: explicit toggles and markers persist, but nothing is auto-resumed. Subagents are
+  left to their parent. Failover bookkeeping still starts fresh after a restart.
+- **Manual subagent toggle.** The host catalog is intentionally empty for subagent sessions in the Web
+  UI, so the client registers a `commandUi` contribution `autoresume` available only for subagent
+  sessions. Bare `/autoresume` opens a popup (On / Off / Status) which executes the host command via
+  `remote.commands.execute(sessionId, '/autoresume on|off|status', [])`. `effectiveEnabled` now also
+  consults persisted explicit toggles before `defaultEnabled`, so startup restore works for saved ON.
+- **Settings page:** new checkbox `restoreInterruptedOnStartup` ("Restore interrupted sessions on
+  startup?", default OFF).
+- **Tests:** `npm test` = 59 host unit tests + 6 headless client tests = 65/65;
+  `npm run test:integration` = 33/33 (3 new parked-input tests: root queue, OFF untouched, child queue;
+  1 full restart-recovery test using real storage-domain, JSONL session logs and a test
+  `sessionController.resolveAgent` fixture; the existing max-tokens/failover/subagent tests still pass).
+  Scripted adapter only, throwaway temp storage/session roots, no network.

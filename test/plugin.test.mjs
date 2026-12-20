@@ -87,7 +87,22 @@ function createAgent(harness, id) {
     idle: true,
     waiters: [],
     sent: [],
-    inbox: { nextTurn: [], nextStep: [] },
+    steered: [],
+    inbox: {
+      nextTurn: [],
+      nextStep: [],
+      remove(messageId) {
+        for (const target of ['nextStep', 'nextTurn']) {
+          const list = agent.inbox[target]
+          const index = list.findIndex((message) => message && message.id === messageId)
+          if (index >= 0) {
+            list.splice(index, 1)
+            return true
+          }
+        }
+        return false
+      },
+    },
     whenIdle() {
       if (this.whenIdleImpl) return this.whenIdleImpl()
       if (this.idle) return Promise.resolve()
@@ -99,6 +114,11 @@ function createAgent(harness, id) {
       // A real agent immediately wakes and eventually claims the message, so
       // the inbox is empty again after the turn. Emit the synchronous
       // insertion notification exactly like the real inbox does.
+      harness.emit('agent/inbox/inserted', { agent: this, message })
+    },
+    steer(message) {
+      if (this.steerError) throw this.steerError
+      this.steered.push(message)
       harness.emit('agent/inbox/inserted', { agent: this, message })
     },
     setBusy(busy) {
@@ -116,6 +136,18 @@ function createAgent(harness, id) {
         source: { kind: 'user' },
         content: [{ type: 'text', text }],
       })
+      harness.emit('agent/inbox/inserted', { agent: this, message })
+      return message
+    },
+    /** Simulate a human message parked in the inbox (followup while running, or steer). */
+    queue(text = 'queued', target = 'nextTurn', source = { kind: 'user' }) {
+      const message = Object.freeze({
+        id: randomUUID(),
+        role: 'user',
+        source,
+        content: [{ type: 'text', text }],
+      })
+      this.inbox[target].push(message)
       harness.emit('agent/inbox/inserted', { agent: this, message })
       return message
     },
@@ -320,19 +352,50 @@ test('the plugin own continuation is not human activity and repeated errors revi
   h.dispose()
 })
 
-test('work already queued when the error happens is left to wake the agent; no revive is scheduled', async () => {
+test('a queued human message is parked, continue is sent, and the parked message is re-queued after it', async () => {
   const h = createHarness({ delayMs: 10 })
   const a = createAgent(h, 'session-a')
   await h.command(a, 'on')
-  a.inbox.nextTurn.push({ id: 'queued-human', role: 'user' })
+  const queued = a.queue('queued human', 'nextTurn')
+
+  h.emit('agent/error', { agent: a, error: new Error('boom') })
+  await waitFor(() => a.sent.length === 2, 1500, 'revive with re-queued input')
+  assert.equal(a.sent[0].source.kind, 'dsh-auto-resume')
+  assert.deepEqual(a.sent[0].content, [{ type: 'text', text: 'continue' }])
+  assert.equal(a.sent[1].id, queued.id)
+  assert.equal(a.sent[1].source.kind, 'user')
+  assert.equal(a.inbox.nextTurn.length, 0)
+  assert.equal(a.inbox.nextStep.length, 0)
+  h.dispose()
+})
+
+test('a parked next-step message is re-queued with steer after continue', async () => {
+  const h = createHarness({ delayMs: 10 })
+  const a = createAgent(h, 'session-a')
+  await h.command(a, 'on')
+  const queued = a.queue('steer me', 'nextStep')
+  const queuedNext = a.queue('later', 'nextTurn')
+
+  h.emit('agent/error', { agent: a, error: new Error('boom') })
+  await waitFor(() => a.sent.length === 2 && a.steered.length === 1, 1500, 'revive with steer and followup')
+  assert.equal(a.sent[0].source.kind, 'dsh-auto-resume')
+  assert.equal(a.sent[1].id, queuedNext.id)
+  assert.equal(a.steered[0].id, queued.id)
+  assert.equal(a.inbox.nextStep.length, 0)
+  assert.equal(a.inbox.nextTurn.length, 0)
+  h.dispose()
+})
+
+test('with autoresume OFF a parked inbox is left untouched', async () => {
+  const h = createHarness({ delayMs: 10 })
+  const a = createAgent(h, 'session-a')
+  const queued = a.queue('stay parked', 'nextTurn')
 
   h.emit('agent/error', { agent: a, error: new Error('boom') })
   await sleep(50)
   assert.equal(a.sent.length, 0)
-
-  a.inbox.nextTurn.length = 0
-  h.emit('agent/error', { agent: a, error: new Error('boom') })
-  await waitFor(() => a.sent.length === 1, 1500, 'revive after queue drained')
+  assert.equal(a.inbox.nextTurn.length, 1)
+  assert.equal(a.inbox.nextTurn[0].id, queued.id)
   h.dispose()
 })
 
@@ -552,13 +615,45 @@ function createLlm(unavailable = []) {
 
 function createStorage(initial = {}, options = {}) {
   const rows = new Map(Object.entries(initial))
-  return {
+  const markerRows = new Map(Object.entries(options.markers ?? {}))
+  const storage = {
     rows,
+    markerRows,
     puts: [],
+    markerPuts: [],
+    markerDeletes: [],
     closed: false,
     async open(spec) {
       if (options.openError) throw options.openError
       if (!/^[a-z][a-z0-9_]*$/.test(spec.name)) throw new Error('invalid unit name')
+      if (spec.name === 'dsh_auto_resume_running') {
+        if (options.markersOpenError) throw options.markersOpenError
+        assert.deepEqual(Object.keys(spec.tables), ['running'])
+        assert.equal(spec.version, 1)
+        return {
+          table(name) {
+            if (name !== 'running') throw new Error('unknown table')
+            return {
+              entries() {
+                return markerRows.entries()
+              },
+              async put(key, value) {
+                if (options.markerPutError) throw options.markerPutError
+                markerRows.set(key, value)
+                storage.markerPuts.push(key)
+              },
+              async delete(key) {
+                storage.markerDeletes.push(key)
+                return markerRows.delete(key)
+              },
+            }
+          },
+          async close() {
+            storage.closed = true
+          },
+        }
+      }
+      if (spec.name !== 'dsh_auto_resume') throw new Error(`unexpected domain ${spec.name}`)
       assert.deepEqual(Object.keys(spec.tables), ['toggles'])
       assert.equal(spec.version, 1)
       return {
@@ -571,15 +666,17 @@ function createStorage(initial = {}, options = {}) {
             async put(key, value) {
               if (options.putError) throw options.putError
               rows.set(key, value)
+              storage.puts.push(key)
             },
           }
         },
         async close() {
-          this.closed = true
+          storage.closed = true
         },
       }
     },
   }
+  return storage
 }
 
 function fallbackConfig(extra = {}) {
@@ -605,13 +702,14 @@ test('native Config declares all volatile settings and defaults defaultEnabled t
   assert.ok(Config && typeof Config.toJSON === 'function')
   const schema = Config.toJSON()
   const props = Config.dict
-  for (const key of ['defaultEnabled', 'delayMs', 'continueText', 'failureThreshold', 'failureWindowMinutes', 'infiniteAttempts', 'reviveOnMaxTokens', 'fallbackModels']) {
+  for (const key of ['defaultEnabled', 'delayMs', 'continueText', 'failureThreshold', 'failureWindowMinutes', 'infiniteAttempts', 'reviveOnMaxTokens', 'restoreInterruptedOnStartup', 'fallbackModels']) {
     assert.ok(props[key], `Config must declare ${key}`)
     assert.equal(props[key].meta.volatile, true, `${key} must be volatile`)
   }
   assert.equal(props.defaultEnabled.meta.default, false)
   assert.equal(props.infiniteAttempts.meta.default, true)
   assert.equal(props.reviveOnMaxTokens.meta.default, true)
+  assert.equal(props.restoreInterruptedOnStartup.meta.default, false)
   assert.equal(props.failureThreshold.meta.default, 3)
   assert.equal(props.failureWindowMinutes.meta.default, 15)
   assert.deepEqual(props.fallbackModels.meta.default, [])
@@ -1034,5 +1132,96 @@ test('turning reviveOnMaxTokens off via internal/update cancels a pending max-to
   h.emit('internal/update', { delayMs: 50, defaultEnabled: true, reviveOnMaxTokens: false }, () => undefined)
   await sleep(80)
   assert.equal(a.sent.length, 0)
+  h.dispose()
+})
+
+test('running markers follow turn/start and turn/end for root sessions only, and survive errors', async () => {
+  const storage = createStorage()
+  const h = createHarness({ defaultEnabled: true, delayMs: 5000 }, { services: { storageDomain: storage } })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  await sleep(20)
+
+  h.emit('session/event', { id: 'session-a', header: {} }, { type: 'turn/start', data: {} })
+  await waitFor(() => storage.markerRows.has('session-a'), 500, 'marker on turn/start')
+  h.emit('session/event', { id: 'session-a', header: {} }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await waitFor(() => !storage.markerRows.has('session-a'), 500, 'marker cleared on completion')
+
+  h.emit('session/event', { id: 'child-1', header: { origin: 'subagent' } }, { type: 'turn/start', data: {} })
+  await sleep(20)
+  assert.equal(storage.markerRows.has('child-1'), false, 'subagent sessions are never marked')
+
+  h.emit('session/event', { id: 'session-a', header: {} }, { type: 'turn/start', data: {} })
+  await waitFor(() => storage.markerRows.has('session-a'), 500, 'marker before failure')
+  h.emit('session/event', { id: 'session-a', header: {} }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: {} } } })
+  await sleep(20)
+  assert.equal(storage.markerRows.has('session-a'), true, 'failed turn keeps the marker for startup recovery')
+  h.dispose()
+})
+
+test('restoreInterruptedOnStartup defaults to OFF and does not touch marked sessions', async () => {
+  const storage = createStorage({ 'session-a': { enabled: true, explicit: true, updatedAt: 1 } }, { markers: { 'session-a': { updatedAt: 1 } } })
+  const h = createHarness({ delayMs: 10, defaultEnabled: false }, { services: { storageDomain: storage } })
+  const a = createModelAgent(h, 'session-a')
+  a.session = { id: 'session-a', header: {}, snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }] }
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { agent: a } } }
+  exposeAgent(h, a)
+  await sleep(40)
+  assert.equal(calls, 0)
+  assert.equal(a.sent.length, 0)
+  assert.equal(storage.markerRows.has('session-a'), true)
+  h.dispose()
+})
+
+test('restoreInterruptedOnStartup=true resolves marked interrupted sessions with saved explicit ON and revives them', async () => {
+  const storage = createStorage({ 'session-a': { enabled: true, explicit: true, updatedAt: 1 } }, { markers: { 'session-a': { updatedAt: 1 } } })
+  const h = createHarness({ delayMs: 10, defaultEnabled: false, restoreInterruptedOnStartup: true }, { services: { storageDomain: storage } })
+  const a = createModelAgent(h, 'session-a')
+  a.session = { id: 'session-a', header: {}, snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }] }
+  const calls = []
+  h.services.sessionController = { async resolveAgent(id) { calls.push(id); return { agent: a } } }
+  exposeAgent(h, a)
+  await waitFor(() => a.sent.length === 1, 1500, 'startup restore revive')
+  assert.deepEqual(calls, ['session-a'])
+  assert.equal(a.sent[0].source.kind, 'dsh-auto-resume')
+  assert.deepEqual(a.sent[0].content, [{ type: 'text', text: 'continue' }])
+  h.dispose()
+})
+
+test('startup restore clears the marker and does not revive a session whose latest turn completed', async () => {
+  const storage = createStorage({ 'session-a': { enabled: true, explicit: true, updatedAt: 1 } }, { markers: { 'session-a': { updatedAt: 1 } } })
+  const h = createHarness({ delayMs: 10, defaultEnabled: false, restoreInterruptedOnStartup: true }, { services: { storageDomain: storage } })
+  const a = createModelAgent(h, 'session-a')
+  a.session = { id: 'session-a', header: {}, snapshotEvents: () => [{ type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } }] }
+  const calls = []
+  h.services.sessionController = { async resolveAgent(id) { calls.push(id); return { agent: a } } }
+  exposeAgent(h, a)
+  await waitFor(() => calls.length === 1, 1000, 'resolveAgent')
+  await waitFor(() => !storage.markerRows.has('session-a'), 1000, 'stale marker cleared')
+  await sleep(30)
+  assert.equal(a.sent.length, 0)
+  h.dispose()
+})
+
+test('startup restore ignores marked sessions that are OFF and clears their markers without restoring them', async () => {
+  const storage = createStorage({}, { markers: { 'session-off': { updatedAt: 1 } } })
+  const h = createHarness({ delayMs: 10, defaultEnabled: false, restoreInterruptedOnStartup: true }, { services: { storageDomain: storage } })
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { error: { code: 'unexpected' } } } }
+  await waitFor(() => !storage.markerRows.has('session-off'), 1000, 'marker cleared for OFF session')
+  assert.equal(calls, 0)
+  h.dispose()
+})
+
+test('a running-marker storage failure is contained; toggles stay durable and a warning is logged', async () => {
+  const storage = createStorage({}, { markersOpenError: new Error('marker disk broken') })
+  const h = createHarness({ delayMs: 10 }, { services: { storageDomain: storage } })
+  const a = createModelAgent(h, 'session-a')
+  exposeAgent(h, a)
+  const result = await h.command(a, 'on')
+  assert.match(result.text, /^autoresume: ON \(explicit, saved\)/)
+  assert.equal(storage.rows.get('session-a').enabled, true)
+  assert.ok(h.warnings.some((args) => String(args[0]).includes('could not open running-marker storage')))
   h.dispose()
 })
