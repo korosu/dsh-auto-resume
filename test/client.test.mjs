@@ -129,7 +129,7 @@ function findByAria(tree, label) {
 }
 
 test('package manifest exposes the client artifact and the browser plugin entry', () => {
-  assert.equal(pkg.version, '0.4.0')
+  assert.equal(pkg.version, '0.4.1')
   assert.equal(pkg.exports['./client'], './dist/client.js')
   assert.ok(existsSync(path.join(root, 'dist/client.js')))
   assert.equal(pkg.dsh.client.platform, 'web')
@@ -145,7 +145,7 @@ test('client registers the row configuration slot with the expected key', () => 
     assert.equal(name, 'react')
     return React
   })
-  assert.deepEqual([...plugin.inject], ['slots'])
+  assert.deepEqual([...plugin.inject], ['slots', 'remote', 'remote.models'])
   let slot = null
   let localeRegistered = false
   let contribution = null
@@ -160,7 +160,7 @@ test('client registers the row configuration slot with the expected key', () => 
         })
         return
       }
-      assert.deepEqual(list, ['commandUi', 'sessions', 'remote'])
+      assert.deepEqual(list, ['commandUi', 'sessions', 'remote', 'remote.commands'])
       cb({
         effect(effect) { effect() },
         get(name) {
@@ -464,10 +464,11 @@ test('client registers a subagent /autoresume popup that executes host commands 
         cb({ effect(effect) { effect() }, get() { return null } })
         return
       }
-      assert.deepEqual(list, ['commandUi', 'sessions', 'remote'])
+      assert.deepEqual(list, ['commandUi', 'sessions', 'remote', 'remote.commands'])
       cb({
         effect(effect) { effect() },
         get(name) {
+          assert.ok(list.includes(name), `service ${name} must be declared in inject`)
           if (name === 'commandUi') return { register(c) { contribution = c; return () => {} } }
           if (name === 'sessions') {
             return {
@@ -484,13 +485,18 @@ test('client registers a subagent /autoresume popup that executes host commands 
           }
           if (name === 'remote') {
             return {
-              commands: {
+              get commands() {
+                throw new Error('cannot get property "remote.commands" without inject')
+              },
+            }
+          }
+          if (name === 'remote.commands') {
+            return {
                 async execute(sessionId, line, attachments) {
                   executed.push({ sessionId, line, attachments })
                   if (line === '/autoresume off') return { ok: false, error: { message: 'offline' } }
                   return { ok: true, value: { commandId: 'cmd-1', result: { kind: 'success', text: 'autoresume: ON (explicit, saved)' } } }
                 },
-              },
             }
           }
           return undefined
@@ -516,4 +522,60 @@ test('client registers a subagent /autoresume popup that executes host commands 
   assert.equal(notices.length, 1)
   assert.equal(notices[0].level, 'error')
   assert.match(notices[0].text, /offline/)
+})
+
+test('client catalog reads remote.models through declared injects and renders catalog routes', async () => {
+  const registration = loadClient()
+  const { React, render } = makeReact()
+  const plugin = registration.factory(() => React)
+  assert.ok(plugin.inject.includes('remote'))
+  assert.ok(plugin.inject.includes('remote.models'))
+  let entry = null
+  const calls = { catalog: 0, on: [] }
+  const models = {
+    async catalog() {
+      calls.catalog += 1
+      return { ok: true, value: { groups: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-x' }] }], failures: [] } }
+    },
+  }
+  const ctx = {
+    inject(_names, cb) { cb({ effect(fn) { fn() }, get() { return null } }) },
+    slots: {
+      inject(_owner, register) { return register() },
+      register(_def, registered) { entry = registered; return () => {} },
+    },
+  }
+  Object.defineProperty(ctx, 'remote', {
+    get() {
+      assert.ok(plugin.inject.includes('remote'), 'remote must be declared in inject')
+      return {
+        models: new Proxy(models, {
+          get(target, prop, receiver) {
+            assert.ok(plugin.inject.includes('remote.models'), 'remote.models must be declared in inject')
+            return Reflect.get(target, prop, receiver)
+          },
+        }),
+        $on(name, listener) { calls.on.push(name); return () => {} },
+      }
+    },
+  })
+  plugin.apply(ctx)
+  const form = {
+    state: {
+      status: 'ready', revision: 1, writable: true,
+      value: { defaultEnabled: false, delayMs: 5000, continueText: 'continue', failureThreshold: 3, failureWindowMinutes: 15, infiniteAttempts: true, reviveOnMaxTokens: true, restoreInterruptedOnStartup: false, fallbackModels: [] },
+    },
+    async mutate() { return true },
+  }
+  let tree = pageTree(entry, form, React, render)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  tree = pageTree(entry, form, React, render)
+  let select = null
+  walk(tree, (node) => {
+    if (node.type === 'select' && node.props.id === 'dsh-auto-resume-catalog') select = node
+  })
+  assert.ok(select, 'catalog select should render once catalog loads')
+  assert.ok(calls.catalog >= 1)
+  assert.ok(calls.on.includes('llm/adapters-updated'))
+  assert.match(JSON.stringify(select), /gpt-x/)
 })

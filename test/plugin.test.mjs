@@ -975,6 +975,46 @@ test('durable toggles: explicit on/off survives a fresh plugin instance (simulat
   h2.dispose()
 })
 
+test('storageDomain arriving after plugin activation (Cordis inject) loads saved toggles and persists early choices', async () => {
+  const storage = createStorage({ 'saved-on': { enabled: true, explicit: true, updatedAt: 1 } })
+  let injectedDeps = null
+  let injectCallback = null
+  const h = createHarness({ delayMs: 8 }, {
+    services: {},
+    ctx: {
+      inject(deps, cb) {
+        injectedDeps = [...deps]
+        injectCallback = cb
+        return { dispose() {} }
+      },
+    },
+  })
+  assert.deepEqual(injectedDeps, ['storageDomain'])
+  assert.equal(typeof injectCallback, 'function')
+  const saved = createAgent(h, 'saved-on')
+  const manual = createAgent(h, 'manual')
+  // Events and commands issued before storageDomain activates wait for the
+  // initial storage attach instead of silently running on memory-only defaults.
+  h.emit('agent/error', { agent: saved, error: new Error('boom') })
+  const pending = h.command(manual, 'on')
+  assert.equal(storage.rows.has('manual'), false)
+
+  h.services.storageDomain = storage
+  injectCallback({ get: (name) => h.services[name] })
+
+  const result = await pending
+  assert.match(result.text, /^autoresume: ON \(explicit, saved\)/)
+  assert.equal(storage.rows.get('manual').enabled, true)
+  await waitFor(() => saved.sent.length === 1, 1500, 'saved toggle loaded from late storage')
+  assert.match((await h.command(saved, 'status')).text, /^autoresume: ON \(explicit, saved\)/)
+  h.dispose()
+
+  const h2 = createHarness({ delayMs: 8 }, { services: { storageDomain: storage } })
+  const manual2 = createAgent(h2, 'manual')
+  assert.match((await h2.command(manual2, 'status')).text, /^autoresume: ON \(explicit, saved\)/)
+  h2.dispose()
+})
+
 test('defaultEnabled=true makes new sessions ON by default; explicit off overrides it and is saved', async () => {
   const storage = createStorage()
   const h = createHarness({ delayMs: 8, defaultEnabled: true }, { services: { storageDomain: storage } })

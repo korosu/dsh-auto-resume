@@ -87,6 +87,8 @@ const STORAGE_DOMAIN = 'dsh_auto_resume';
 const STORAGE_TABLE = 'toggles';
 const MARKERS_DOMAIN = 'dsh_auto_resume_running';
 const MARKERS_TABLE = 'running';
+/** How long to wait for a late storageDomain provider before starting anyway. */
+const STORAGE_WAIT_MS = 2000;
 function readValue(value) {
     if (value !== null && typeof value === 'object') {
         const getter = value.get;
@@ -244,11 +246,15 @@ export function apply(rawCtx, rawConfig) {
     const cfg = () => resolveConfig(configRef);
     const states = new Map();
     const persisted = new Map();
+    /** Explicit toggles made before toggle storage attached; flushed once it opens. */
+    const dirtyToggles = new Map();
     let domain;
     let table;
     let markerDomain;
     let markers;
     const markerDesired = new Map();
+    /** Marker ids changed while marker storage was not attached yet. */
+    const markerTouched = new Set();
     let markerWrites = Promise.resolve();
     let disposed = false;
     let readyDone = false;
@@ -343,14 +349,7 @@ export function apply(rawCtx, rawConfig) {
      * marker. Writes are chained so a later clear cannot overtake an earlier
      * mark; failures are contained and retried on the next state change.
      */
-    const setMarker = (sessionId, on) => {
-        if (!markers)
-            return;
-        const current = markerDesired.get(sessionId) === true;
-        if (current === on)
-            return;
-        markerDesired.set(sessionId, on);
-        const targetTable = markers;
+    const writeMarker = (sessionId, on, targetTable) => {
         markerWrites = markerWrites.then(async () => {
             if (on)
                 await targetTable.put(sessionId, { updatedAt: Date.now() });
@@ -361,6 +360,17 @@ export function apply(rawCtx, rawConfig) {
             if (markerDesired.get(sessionId) === on)
                 markerDesired.delete(sessionId);
         });
+    };
+    const setMarker = (sessionId, on) => {
+        const current = markerDesired.get(sessionId) === true;
+        if (current === on)
+            return;
+        markerDesired.set(sessionId, on);
+        if (!markers) {
+            markerTouched.add(sessionId);
+            return;
+        }
+        writeMarker(sessionId, on, markers);
     };
     const sessionAutoEnabled = (sessionId) => {
         const agent = liveAgentById(sessionId);
@@ -535,17 +545,26 @@ export function apply(rawCtx, rawConfig) {
         }
         return undefined;
     };
+    let warnedNoToggleStorage = false;
     const persistToggle = async (agentId, enabled) => {
         const record = { enabled, explicit: true, updatedAt: Date.now() };
-        if (!table)
+        if (!table) {
+            dirtyToggles.set(agentId, enabled);
+            if (!warnedNoToggleStorage) {
+                warnedNoToggleStorage = true;
+                warn('toggle storage is not available; explicit toggles are kept in memory only');
+            }
             return false;
+        }
         try {
             await table.put(agentId, record);
             persisted.set(agentId, record);
+            dirtyToggles.delete(agentId);
             return true;
         }
         catch (error) {
             warn('could not persist the autoresume toggle; it stays active in memory only', error);
+            dirtyToggles.set(agentId, enabled);
             return false;
         }
     };
@@ -1296,11 +1315,27 @@ export function apply(rawCtx, rawConfig) {
             queuedEvents.push(task);
         }
     };
-    const initStorage = async () => {
+    const initStorage = async (sourceCtx) => {
+        const readFacility = () => {
+            try {
+                if (sourceCtx && typeof sourceCtx.get === 'function') {
+                    const scoped = sourceCtx.get('storageDomain');
+                    if (scoped)
+                        return scoped;
+                }
+            }
+            catch { /* fall through to the plugin context */ }
+            try {
+                return typeof ctx.get === 'function'
+                    ? ctx.get('storageDomain')
+                    : undefined;
+            }
+            catch {
+                return undefined;
+            }
+        };
         try {
-            const facility = typeof ctx.get === 'function'
-                ? ctx.get('storageDomain')
-                : undefined;
+            const facility = readFacility();
             if (!facility || typeof facility.open !== 'function')
                 return;
             const opened = await facility.open({
@@ -1327,10 +1362,29 @@ export function apply(rawCtx, rawConfig) {
             }
             table = openedTable;
             for (const [id, state] of states) {
+                // An explicit choice made in this process before storage attached is
+                // newer than the stored record: keep it and flush it below.
+                if (dirtyToggles.has(id))
+                    continue;
                 const saved = persisted.get(id);
                 if (saved && !state.explicit) {
                     state.enabled = saved.enabled;
                     state.explicit = true;
+                    if (!saved.enabled) {
+                        state.epoch += 1;
+                        cancelPending(state);
+                    }
+                }
+            }
+            for (const [id, enabled] of [...dirtyToggles]) {
+                const record = { enabled, explicit: true, updatedAt: Date.now() };
+                try {
+                    await openedTable.put(id, record);
+                    persisted.set(id, record);
+                    dirtyToggles.delete(id);
+                }
+                catch (error) {
+                    warn('could not persist an explicit autoresume toggle made before storage was ready; it stays active in memory only', error);
                 }
             }
         }
@@ -1339,9 +1393,7 @@ export function apply(rawCtx, rawConfig) {
             return;
         }
         try {
-            const facility = typeof ctx.get === 'function'
-                ? ctx.get('storageDomain')
-                : undefined;
+            const facility = readFacility();
             if (!facility || typeof facility.open !== 'function')
                 return;
             const openedMarkers = await facility.open({
@@ -1358,16 +1410,26 @@ export function apply(rawCtx, rawConfig) {
             }
             markerDomain = openedMarkers;
             const openedMarkersTable = openedMarkers.table(MARKERS_TABLE);
+            const stored = new Set();
             for (const [id, value] of openedMarkersTable.entries()) {
                 try {
                     markerValueSchema.parse(value);
-                    markerDesired.set(id, true);
+                    stored.add(id);
                 }
                 catch (error) {
                     warn('ignoring an invalid stored autoresume running marker', error);
                 }
             }
             markers = openedMarkersTable;
+            for (const id of stored) {
+                // A marker changed in this process before storage attached wins.
+                if (!markerTouched.has(id))
+                    markerDesired.set(id, true);
+            }
+            for (const id of [...markerTouched]) {
+                writeMarker(id, markerDesired.get(id) === true, openedMarkersTable);
+            }
+            markerTouched.clear();
         }
         catch (error) {
             warn('could not open running-marker storage; optional startup recovery is unavailable', error);
@@ -1386,25 +1448,71 @@ export function apply(rawCtx, rawConfig) {
             }
         }
     };
-    let hasStorageFacility = false;
-    try {
-        const facility = typeof ctx.get === 'function' ? ctx.get('storageDomain') : undefined;
-        hasStorageFacility = !!facility && typeof facility.open === 'function';
-    }
-    catch {
-        hasStorageFacility = false;
-    }
-    if (hasStorageFacility) {
-        ready = initStorage().finally(() => {
-            readyDone = true;
-            flushQueued();
+    let readyResolve;
+    ready = new Promise((resolve) => { readyResolve = resolve; });
+    let storageWaitTimer;
+    const markReady = () => {
+        if (readyDone)
+            return;
+        readyDone = true;
+        readyResolve?.();
+        flushQueued();
+    };
+    const hasStorageFacility = (service) => !!service && typeof service.open === 'function';
+    const startStorage = (sourceCtx) => {
+        if (disposed)
+            return;
+        if (storageWaitTimer !== undefined) {
+            clearTimeout(storageWaitTimer);
+            storageWaitTimer = undefined;
+        }
+        void initStorage(sourceCtx).finally(() => {
+            if (disposed)
+                return;
+            markReady();
             if (cfg().restoreInterruptedOnStartup)
                 void scanInterruptedSessions();
         });
+    };
+    const initialFacility = (() => {
+        try {
+            return typeof ctx.get === 'function' ? ctx.get('storageDomain') : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    })();
+    if (hasStorageFacility(initialFacility)) {
+        startStorage();
+    }
+    else if (typeof ctx.inject === 'function') {
+        // Real Cordis: storageDomain is provided asynchronously by storage-domain
+        // (it itself waits for the storage backends). Wait for it instead of
+        // giving up on durable toggles forever.
+        let storageStarted = false;
+        try {
+            ctx.inject(['storageDomain'], (scope) => {
+                if (disposed || storageStarted)
+                    return;
+                storageStarted = true;
+                startStorage(scope);
+            });
+        }
+        catch (error) {
+            warn('could not wait for the storageDomain service; toggles will be kept in memory only', error);
+        }
+        storageWaitTimer = setTimeout(() => {
+            storageWaitTimer = undefined;
+            if (!readyDone) {
+                warn('storageDomain did not become available in time; autoresume starts with live defaults and will load saved toggles when storage appears');
+                markReady();
+            }
+        }, STORAGE_WAIT_MS);
+        storageWaitTimer.unref?.();
     }
     else {
-        ready = Promise.resolve();
-        readyDone = true;
+        // Minimal/fake contexts without Cordis inject: start immediately.
+        markReady();
     }
     warnIfWindowTooShort(cfg());
     let lastDefaultEnabled = cfg().defaultEnabled;
@@ -1468,12 +1576,19 @@ export function apply(rawCtx, rawConfig) {
     if (typeof ctx.effect === 'function') {
         ctx.effect(() => () => {
             disposed = true;
+            if (storageWaitTimer !== undefined) {
+                clearTimeout(storageWaitTimer);
+                storageWaitTimer = undefined;
+            }
+            readyResolve?.();
             for (const state of states.values()) {
                 state.epoch += 1;
                 cancelPending(state);
                 state.ownIds.clear();
             }
             states.clear();
+            dirtyToggles.clear();
+            markerTouched.clear();
             queuedEvents.length = 0;
             const opened = domain;
             domain = undefined;

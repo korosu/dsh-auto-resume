@@ -181,6 +181,12 @@ names matching `/^[a-z][a-z0-9_]*$/`. If storage cannot be opened, the plugin wa
 in-memory toggles plus the live `defaultEnabled` value. Failover state (streak, anchor, `stopped`) is
 in-process only; the applied model choice itself persists in the session log.
 
+`storageDomain` is provided asynchronously during DSH boot (storage-domain itself waits for its
+backends). The plugin waits for that service instead of checking once at activation: saved toggles
+are loaded as soon as storage attaches, and an explicit toggle made before that moment is kept in
+memory and written to storage once it opens. Only when the service never appears does the plugin fall
+back to memory-only toggles, with a warning.
+
 While a root session (not a subagent) is enabled, the plugin also keeps a running marker in domain
 `dsh_auto_resume_running`, table `running`, keyed by root session id, value `{ updatedAt }`. The marker
 is written on `turn/start` when the effective toggle is ON, kept across failed/max-tokens turns and an

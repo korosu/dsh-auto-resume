@@ -875,6 +875,53 @@ test('real storage-domain: explicit /autoresume toggle survives a plugin reload 
   }
 })
 
+test('real storage-domain: plugin mounted before storageDomain still saves toggles and restores them after restart', async () => {
+  const { default: Storage } = await import(moduleUrl('packages/storage/storage/lib/index.js'))
+  const storageJson = await import(moduleUrl('packages/storage/storage-json/lib/index.js'))
+  const storageDomain = await import(moduleUrl('packages/storage/storage-domain/lib/index.js'))
+  const root = mkdtempSync(path.join(tmpdir(), 'dsh-auto-resume-storage-late-'))
+  const agentId = `auto-resume-storage-late-${randomUUID()}`
+
+  async function boot() {
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(GoalService)
+    await ctx.plugin(CommandRuntime)
+    await ctx.plugin(AgentLoop, {})
+    const adapter = new ScriptedAdapter([new Error('provider down'), textResponse('resumed')])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    // Real DSH boot order: the plugin is applied while storage-domain has not
+    // provided storageDomain yet (it waits for the storage backends itself).
+    await ctx.plugin(plugin, { delayMs: 30 })
+    assert.equal(ctx.get('storageDomain'), undefined)
+    await ctx.plugin(Storage)
+    await ctx.plugin(storageJson, { root })
+    await ctx.plugin(storageDomain, { backend: 'json' })
+    const agent = await ctx.agentLoop.create(agentId, { provider: 'mock', model: 'mock' })
+    return { ctx, agent, adapter }
+  }
+
+  try {
+    const first = await boot()
+    let result = await slash(first.ctx, first.agent, '/autoresume on')
+    assert.match(result.text, /ON \(explicit, saved\)/)
+    await first.ctx.fiber.dispose()
+
+    const second = await boot()
+    try {
+      result = await slash(second.ctx, second.agent, '/autoresume status')
+      assert.match(result.text, /ON \(explicit, saved\)/)
+      second.agent.followup(human('hello'))
+      await until(() => second.adapter.requests.length === 2 && second.agent.status === 'idle', { label: 'revive after restart with late storage' })
+      assert.equal(second.adapter.requests.length, 2)
+    } finally {
+      await second.ctx.fiber.dispose()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
 test('max-tokens: a normal session is revived on the current model and it is not counted as a failure', async () => {
   const { ctx, agent, adapter, inserted } = await setup({
     script: [maxTokensResponse('reply cut off'), textResponse('finished')],

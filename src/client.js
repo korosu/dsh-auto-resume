@@ -673,7 +673,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'remote', 'remote.models'],
       apply(ctx) {
         hostCtx = ctx
         ctx.inject(['locale'], (scope) => {
@@ -685,7 +685,7 @@ window.__ModuleLoader__.load({
             }
           }, 'dsh-auto-resume: ui locale')
         })
-        ctx.inject(['commandUi', 'sessions', 'remote'], (scope) => {
+        ctx.inject(['commandUi', 'sessions', 'remote', 'remote.commands'], (scope) => {
           scope.effect(() => {
             const commandUi = scope.get('commandUi')
             const sessions = scope.get('sessions')
@@ -711,8 +711,7 @@ window.__ModuleLoader__.load({
             }
             const runCommand = async (session, line) => {
               try {
-                const remote = scope.get('remote')
-                const commands = remote && remote.commands
+                const commands = scope.get('remote.commands')
                 if (!commands || typeof commands.execute !== 'function') return
                 const response = await commands.execute(session.sessionId, line, [])
                 if (!response || response.ok !== true) {
