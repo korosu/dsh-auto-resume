@@ -65,6 +65,10 @@ export const Config = z.object({
         .default(true)
         .description('Возобновлять ход после обрезки ответа по лимиту токенов (turn/end max-tokens): отправить продолжение на текущей модели. Не считается сбоем для порога и резервных моделей.')
         .volatile(),
+    restoreTodos: z.boolean()
+        .default(true)
+        .description('Восстанавливать список дел (todo) после сбоя или обрезки хода: при следующем ходе (возобновление плагином или ручное продолжение) заново записать последний видимый список в журнал сессии событием todo/write, чтобы панель задач снова стала видимой. Текст в подсказку модели не добавляется.')
+        .volatile(),
     restoreInterruptedOnStartup: z.boolean()
         .default(false)
         .description('При запуске DSH автоматически продолжать корневые сессии с включённым autoresume, прерванные перезапуском (по умолчанию выключено).')
@@ -132,6 +136,67 @@ function sameRoute(a, b) {
     const ak = routeKeyOf(a);
     return ak !== undefined && ak === routeKeyOf(b);
 }
+/** Keep only well-formed todo items; an empty or invalid list means "nothing to restore". */
+function sanitizeTodos(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    const todos = [];
+    for (const item of value) {
+        if (item === null || typeof item !== 'object')
+            continue;
+        const record = item;
+        const content = typeof record.content === 'string' ? record.content : '';
+        const status = record.status;
+        if (content.trim().length === 0)
+            continue;
+        if (status !== 'pending' && status !== 'in_progress' && status !== 'completed')
+            continue;
+        todos.push({ content, status });
+    }
+    return todos.length > 0 ? todos : undefined;
+}
+/**
+ * The todo list currently visible in the todos panel: the latest todo/write
+ * snapshot since the most recent turn/start, folded from the session log the
+ * same way the host todo projection folds it. Reads the authoritative session
+ * events (not a cached view) so it is correct even while the projection is
+ * being updated for the current event.
+ */
+function readTodoSnapshot(session, through) {
+    try {
+        if (!session || typeof session.snapshotEvents !== 'function')
+            return undefined;
+        const all = session.snapshotEvents();
+        if (!Array.isArray(all))
+            return undefined;
+        // When a specific event is being handled (turn/end), fold the log only up
+        // to that event. Event handlers may run after later events already landed
+        // (e.g. while startup waits for storage and queues session/event); reading
+        // the live end of the log would see a following turn/start and wrongly
+        // conclude that the checklist was already reset.
+        let events = all;
+        if (through) {
+            const index = typeof through.seq === 'number'
+                ? all.findIndex((item) => item && item.seq === through.seq)
+                : all.indexOf(through);
+            if (index >= 0)
+                events = all.slice(0, index + 1);
+        }
+        let current;
+        for (const event of events) {
+            if (!event || typeof event.type !== 'string')
+                continue;
+            if (event.type === 'turn/start')
+                current = undefined;
+            else if (event.type === 'todo/write')
+                current = sanitizeTodos(event.data?.todos);
+        }
+        return current;
+    }
+    catch {
+        return undefined;
+    }
+}
 function resolveConfig(raw) {
     const input = raw !== null && typeof raw === 'object' ? raw : {};
     const delayValue = readValue(input.delayMs);
@@ -154,6 +219,8 @@ function resolveConfig(raw) {
     const infiniteAttempts = infiniteValue !== false;
     const reviveOnMaxTokensValue = readValue(input.reviveOnMaxTokens);
     const reviveOnMaxTokens = reviveOnMaxTokensValue !== false;
+    const restoreTodosValue = readValue(input.restoreTodos);
+    const restoreTodos = restoreTodosValue !== false;
     const restoreInterruptedValue = readValue(input.restoreInterruptedOnStartup);
     const restoreInterruptedOnStartup = restoreInterruptedValue === true;
     const defaultEnabledValue = readValue(input.defaultEnabled);
@@ -175,6 +242,7 @@ function resolveConfig(raw) {
         failureWindowMinutes,
         infiniteAttempts,
         reviveOnMaxTokens,
+        restoreTodos,
         restoreInterruptedOnStartup,
         fallbackModels,
     };
@@ -245,6 +313,13 @@ export function apply(rawCtx, rawConfig) {
     let configRef = rawConfig ?? {};
     const cfg = () => resolveConfig(configRef);
     const states = new Map();
+    /**
+     * Last visible todo list of a session whose turn ended abnormally, kept even
+     * for chats that have no autoresume state (autoresume OFF, never enabled).
+     * The list is re-published when the next turn starts, whether that turn is
+     * our revival or a manual continuation by the user.
+     */
+    const todoSnapshots = new Map();
     const persisted = new Map();
     /** Explicit toggles made before toggle storage attached; flushed once it opens. */
     const dirtyToggles = new Map();
@@ -606,10 +681,12 @@ export function apply(rawCtx, rawConfig) {
         state.ownIds.add(message.id);
         try {
             agent.followup(message);
+            return true;
         }
         catch (error) {
             state.ownIds.delete(message.id);
             warn('could not queue the continuation', error);
+            return false;
         }
     };
     /**
@@ -832,8 +909,18 @@ export function apply(rawCtx, rawConfig) {
         }
         state.pending = undefined;
         const parked = allowQueued ? parkQueuedInput(agent, state) : [];
+        // Capture the checklist that was visible when the failed/cut-off turn
+        // ended (also covers a turn/end that happened before this plugin saw it,
+        // e.g. startup recovery). It is re-appended when the next turn starts.
+        const todoSnapshot = config.restoreTodos ? readTodoSnapshot(agent.session) : undefined;
         rearmGoal(agent);
-        sendContinue(agent, state);
+        const queued = sendContinue(agent, state);
+        if (queued) {
+            if (config.restoreTodos && todoSnapshot)
+                state.pendingTodoRestore = todoSnapshot;
+            else
+                state.pendingTodoRestore = undefined;
+        }
         if (parked.length > 0)
             restoreParkedInput(agent, parked);
     };
@@ -1033,6 +1120,7 @@ export function apply(rawCtx, rawConfig) {
         const agent = payload?.agent;
         if (!agent || typeof agent.id !== 'string')
             return;
+        todoSnapshots.delete(agent.id);
         const state = states.get(agent.id);
         if (!state)
             return;
@@ -1068,7 +1156,8 @@ export function apply(rawCtx, rawConfig) {
             }
         }
         if (event.type === 'turn/end') {
-            const kind = event.data?.reason?.kind;
+            const reason = event.data?.reason;
+            const kind = reason?.kind;
             let state = states.get(id);
             if (kind === 'completed' || kind === 'max-tokens') {
                 if (state) {
@@ -1076,6 +1165,30 @@ export function apply(rawCtx, rawConfig) {
                     state.lastFailureAt = null;
                     state.stopped = false;
                 }
+            }
+            // A turn that failed, was cut off, or was orphaned by a crash/disposal
+            // leaves the last visible checklist in the todos panel until the next
+            // turn/start resets it. Remember that list so the next turn (revived by
+            // this plugin or continued manually) can re-publish it.
+            const abnormal = kind === 'error' || kind === 'max-tokens' || kind === 'interrupted'
+                || (kind === 'aborted' && reason?.reason?.kind === 'disposed');
+            if (abnormal && cfg().restoreTodos) {
+                const snapshot = readTodoSnapshot(session, event);
+                if (snapshot)
+                    todoSnapshots.set(id, snapshot);
+                else
+                    todoSnapshots.delete(id);
+                if (!state && snapshot && liveAgentById(id))
+                    state = getState(id);
+                if (state)
+                    state.pendingTodoRestore = snapshot;
+            }
+            else if (!abnormal) {
+                // A normally finished turn clears the checklist on the next turn/start
+                // by itself; never resurrect it from an older failed turn.
+                todoSnapshots.delete(id);
+                if (state)
+                    state.pendingTodoRestore = undefined;
             }
             if (kind === 'max-tokens') {
                 // A reply cut off by the output token limit ends the turn normally:
@@ -1101,6 +1214,37 @@ export function apply(rawCtx, rawConfig) {
                     return;
                 scheduleRevive(agent, state, 'max-tokens');
             }
+            return;
+        }
+        if (event.type === 'turn/start') {
+            const state = states.get(id);
+            const todos = state?.pendingTodoRestore ?? todoSnapshots.get(id);
+            if (state)
+                state.pendingTodoRestore = undefined;
+            todoSnapshots.delete(id);
+            if (!todos || todos.length === 0)
+                return;
+            if (!cfg().restoreTodos)
+                return;
+            const hadState = Boolean(state);
+            // Never append synchronously from inside a session/event observer: the
+            // session rejects re-entrant appends while the current event is still
+            // being published. A microtask runs right after that boundary closes,
+            // before the new turn reaches its first model step.
+            queueMicrotask(() => {
+                if (disposed || !cfg().restoreTodos)
+                    return;
+                if (hadState && !states.has(id))
+                    return;
+                try {
+                    if (typeof session?.append !== 'function')
+                        return;
+                    session.append('todo/write', { todos: todos.map(item => ({ content: item.content, status: item.status })) });
+                }
+                catch (error) {
+                    warn('could not restore the todo list after the failed turn', error);
+                }
+            });
             return;
         }
         const state = states.get(id);
@@ -1517,6 +1661,7 @@ export function apply(rawCtx, rawConfig) {
     warnIfWindowTooShort(cfg());
     let lastDefaultEnabled = cfg().defaultEnabled;
     let lastReviveOnMaxTokens = cfg().reviveOnMaxTokens;
+    let lastRestoreTodos = cfg().restoreTodos;
     let lastRestoreInterruptedOnStartup = cfg().restoreInterruptedOnStartup;
     ctx.on('internal/update', (nextConfig, next) => {
         try {
@@ -1545,6 +1690,14 @@ export function apply(rawCtx, rawConfig) {
                             cancelPending(state);
                         }
                     }
+                }
+            }
+            if (lastRestoreTodos !== config.restoreTodos) {
+                lastRestoreTodos = config.restoreTodos;
+                if (!config.restoreTodos) {
+                    for (const state of states.values())
+                        state.pendingTodoRestore = undefined;
+                    todoSnapshots.clear();
                 }
             }
             for (const [id, marked] of [...markerDesired]) {
@@ -1587,6 +1740,7 @@ export function apply(rawCtx, rawConfig) {
                 state.ownIds.clear();
             }
             states.clear();
+            todoSnapshots.clear();
             dirtyToggles.clear();
             markerTouched.clear();
             queuedEvents.length = 0;

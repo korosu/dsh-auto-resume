@@ -105,6 +105,7 @@ volatile config; saving updates the running plugin in place, without restarting 
 | `failureWindowMinutes` | `15` | `0` = no window. If more than this many minutes pass between failures, the streak restarts at 1. |
 | `infiniteAttempts` | `true` | When the chain is exhausted, wrap back to the anchor model. OFF stops after the last fallback also failed. |
 | `reviveOnMaxTokens` | `true` | Send a continuation when a reply ends with `max-tokens` (output token limit reached). Not a failure: never increments the streak and never switches models. OFF leaves cut-off turns untouched while the chat stays ON. |
+| `restoreTodos` | `true` | Re-publish the last visible todo list after a failed or cut-off turn when the next turn starts (revived automatically or continued manually), so the todos panel comes back. The list is written as the official `todo/write` session event; nothing is added to the model prompt. |
 | `restoreInterruptedOnStartup` | `false` | Opt-in recovery after a DSH/plugin restart: revive enabled root sessions whose latest turn was interrupted. See [Restart recovery](#restart-recovery-opt-in). |
 | `fallbackModels` | `[]` | Ordered list of `{ provider, model, reasoningEffort? }` routes. |
 
@@ -137,6 +138,23 @@ marked with a warning.
   streak bookkeeping. Turning `reviveOnMaxTokens` OFF while a cut-off revival is pending cancels it.
 - The same cancellation rules apply: a foreign inbox message cancels a pending continuation (without
   resetting the streak), and `turn/end` with reason `aborted` from a manual cancel never schedules one.
+
+### Todo list restoration (`restoreTodos`)
+
+- DSH's `todos` projection shows the latest `todo/write` list written by the `todo_write` tool, and the
+  projection resets it to `null` on every `turn/start`. That is why the tasks panel disappears when a
+  failed or cut-off turn is followed by a new turn, even though the task itself is still there.
+- With `restoreTodos` enabled (default), the plugin remembers the last visible list when a turn ends
+  abnormally (`error`, `max-tokens`, `interrupted`, or `aborted` because of disposal), folding the
+  session log up to that exact event. At revival time it also captures the list directly, which covers
+  revival paths where the plugin never saw the end of the turn (for example startup recovery). The
+  snapshot is kept per session even for chats with auto-resume OFF, so a manual continuation restores
+  the panel as well.
+- When the next `turn/start` arrives, the plugin appends the standard `todo/write` session event
+  (`{ todos }`) in a microtask — after the event publication boundary closes and before the first model
+  step. Nothing is injected into the model prompt; the UI receives the normal projection update push.
+- The snapshot is consumed once. A normally completed turn, an explicitly emptied list, or
+  `restoreTodos: false` means nothing is restored.
 
 ### Fallback chain
 

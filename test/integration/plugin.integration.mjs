@@ -40,6 +40,7 @@ const { LlmAdapter, createUserMessage } = await import(moduleUrl('packages/llm/l
 const { default: SubagentRuntime } = await import(moduleUrl('packages/subagent/subagent/lib/index.js'))
 const SubagentSpawn = await import(moduleUrl('packages/subagent/subagent-spawn-in-process/lib/index.js'))
 const JsonlSessionPersistence = await import(moduleUrl('packages/session/session-persistence-jsonl/lib/index.js'))
+const ToolTodo = await import(moduleUrl('packages/todo/tool-todo/lib/index.js'))
 const plugin = await import(pathToFileURL(path.resolve(import.meta.dirname, '../../dist/index.js')).href)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -81,6 +82,17 @@ function maxTokensResponse(text) {
   ]
 }
 
+/** A streamed tool-call reply, the shape the real agent loop expects from an adapter. */
+function toolCallResponse(callId, name, args) {
+  const argumentsJson = JSON.stringify(args)
+  return [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: callId, name, argumentsDelta: argumentsJson },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name, arguments: argumentsJson } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+}
+
 /** Small request-recording adapter with scripted failures only; never touches the network. */
 class ScriptedAdapter extends LlmAdapter {
   requests = []
@@ -113,13 +125,14 @@ class ScriptedAdapter extends LlmAdapter {
   }
 }
 
-async function setup({ script, delayMs = 80, config = {}, providers = ['mock'] } = {}) {
+async function setup({ script, delayMs = 80, config = {}, providers = ['mock'], withTodos = false } = {}) {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(GoalService)
   await ctx.plugin(CommandRuntime)
   await ctx.plugin(goalRoundDriver)
   await ctx.plugin(AgentLoop, {})
+  if (withTodos) await ctx.plugin(ToolTodo, { allowParallelInProgress: true })
   const adapter = new ScriptedAdapter(script)
   ctx.llm.registerAdapter(providers, adapter)
   const fiber = await ctx.plugin(plugin, { delayMs, ...config })
@@ -1231,5 +1244,138 @@ test('startup restore: an explicitly enabled root session interrupted by a resta
   } finally {
     rmSync(sessionsRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     rmSync(storageRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+const integrationTodos = [
+  { content: 'read the code', status: 'in_progress' },
+  { content: 'write the fix', status: 'pending' },
+]
+
+function lastTurnStart(events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index].type === 'turn/start') return index
+  }
+  return -1
+}
+
+test('todos: the real todo_write list is restored on the revived turn and the host projection shows it again', async () => {
+  const { ctx, agent, adapter } = await setup({
+    script: [
+      toolCallResponse('call-todo-1', 'todo_write', { todos: integrationTodos }),
+      new Error('provider down'),
+      textResponse('resumed'),
+    ],
+    delayMs: 60,
+    withTodos: true,
+  })
+  try {
+    const on = await slash(ctx, agent, '/autoresume on')
+    assert.match(on.text, /ON \(explicit/)
+    agent.followup(human('plan and do the work'))
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle',
+      { timeout: 8000, label: 'revived turn after the real todo_write' })
+
+    const events = agent.session.snapshotEvents()
+    const writes = events.filter(event => event.type === 'todo/write')
+    assert.equal(writes.length, 2, 'the real tool write plus one plugin restore')
+    assert.deepEqual(writes[1].data.todos, integrationTodos)
+    assert.ok(events.lastIndexOf(writes[1]) > lastTurnStart(events), 'the restore lands after the revived turn/start')
+    assert.deepEqual(ctx.sessionProjections.getProjections(agent.session, ['todos']).values.todos, integrationTodos)
+
+    const lastRequest = adapter.requests[adapter.requests.length - 1]
+    const userTexts = lastRequest.messages
+      .filter(message => message.role === 'user')
+      .flatMap(message => message.content.filter(block => block.type === 'text').map(block => block.text))
+    assert.equal(userTexts[userTexts.length - 1], 'continue')
+    assert.ok(!userTexts.some(text => text.includes('write the fix')), 'the restored checklist is not injected as prompt text')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('todos: restoreTodos=false leaves the projection empty after an error revival', async () => {
+  const { ctx, agent, adapter } = await setup({
+    script: [
+      toolCallResponse('call-todo-2', 'todo_write', { todos: integrationTodos }),
+      new Error('provider down'),
+      textResponse('resumed'),
+    ],
+    delayMs: 60,
+    withTodos: true,
+    config: { restoreTodos: false },
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    agent.followup(human('plan and do the work'))
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle',
+      { timeout: 8000, label: 'revived turn without todo restore' })
+    const events = agent.session.snapshotEvents()
+    assert.equal(events.filter(event => event.type === 'todo/write').length, 1, 'only the tool write remains')
+    assert.equal(ctx.sessionProjections.getProjections(agent.session, ['todos']).values.todos, null)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('todos: a manual continuation after a failed turn restores the list with autoresume OFF', async () => {
+  const { ctx, agent, adapter } = await setup({
+    script: [
+      toolCallResponse('call-todo-3', 'todo_write', { todos: integrationTodos }),
+      new Error('provider down'),
+      textResponse('manual resume'),
+    ],
+    delayMs: 60,
+    withTodos: true,
+  })
+  try {
+    agent.followup(human('plan and do the work'))
+    await until(() => adapter.requests.length === 2 && agent.status === 'idle', { label: 'failed turn' })
+    await sleep(250)
+    assert.equal(adapter.requests.length, 2, 'autoresume is OFF so no automatic revival happens')
+
+    agent.followup(human('continue'))
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle',
+      { timeout: 8000, label: 'manual continuation' })
+    // In this harness storageDomain never arrives, so session/event delivery
+    // waits for the plugin's storage timeout; wait for the restored projection.
+    await until(() => {
+      const todos = ctx.sessionProjections.getProjections(agent.session, ['todos']).values.todos
+      return Array.isArray(todos) && todos.length === integrationTodos.length
+    }, { timeout: 6000, label: 'todo projection restored after manual continuation' })
+    const events = agent.session.snapshotEvents()
+    const writes = events.filter(event => event.type === 'todo/write')
+    assert.equal(writes.length, 2)
+    assert.deepEqual(writes[1].data.todos, integrationTodos)
+    assert.ok(events.lastIndexOf(writes[1]) > lastTurnStart(events))
+    assert.deepEqual(ctx.sessionProjections.getProjections(agent.session, ['todos']).values.todos, integrationTodos)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('todos: a max-tokens cut-off after a real todo_write restores the checklist on the revived turn', async () => {
+  const { ctx, agent, adapter } = await setup({
+    script: [
+      toolCallResponse('call-todo-4', 'todo_write', { todos: integrationTodos }),
+      maxTokensResponse('cut off'),
+      textResponse('resumed after cut-off'),
+    ],
+    delayMs: 60,
+    withTodos: true,
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    agent.followup(human('plan and do the work'))
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle',
+      { timeout: 8000, label: 'revived turn after max-tokens' })
+    const events = agent.session.snapshotEvents()
+    const writes = events.filter(event => event.type === 'todo/write')
+    assert.equal(writes.length, 2)
+    assert.deepEqual(writes[1].data.todos, integrationTodos)
+    assert.ok(events.lastIndexOf(writes[1]) > lastTurnStart(events))
+    assert.deepEqual(ctx.sessionProjections.getProjections(agent.session, ['todos']).values.todos, integrationTodos)
+  } finally {
+    await ctx.fiber.dispose()
   }
 })

@@ -702,13 +702,14 @@ test('native Config declares all volatile settings and defaults defaultEnabled t
   assert.ok(Config && typeof Config.toJSON === 'function')
   const schema = Config.toJSON()
   const props = Config.dict
-  for (const key of ['defaultEnabled', 'delayMs', 'continueText', 'failureThreshold', 'failureWindowMinutes', 'infiniteAttempts', 'reviveOnMaxTokens', 'restoreInterruptedOnStartup', 'fallbackModels']) {
+  for (const key of ['defaultEnabled', 'delayMs', 'continueText', 'failureThreshold', 'failureWindowMinutes', 'infiniteAttempts', 'reviveOnMaxTokens', 'restoreTodos', 'restoreInterruptedOnStartup', 'fallbackModels']) {
     assert.ok(props[key], `Config must declare ${key}`)
     assert.equal(props[key].meta.volatile, true, `${key} must be volatile`)
   }
   assert.equal(props.defaultEnabled.meta.default, false)
   assert.equal(props.infiniteAttempts.meta.default, true)
   assert.equal(props.reviveOnMaxTokens.meta.default, true)
+  assert.equal(props.restoreTodos.meta.default, true)
   assert.equal(props.restoreInterruptedOnStartup.meta.default, false)
   assert.equal(props.failureThreshold.meta.default, 3)
   assert.equal(props.failureWindowMinutes.meta.default, 15)
@@ -1263,5 +1264,178 @@ test('a running-marker storage failure is contained; toggles stay durable and a 
   assert.match(result.text, /^autoresume: ON \(explicit, saved\)/)
   assert.equal(storage.rows.get('session-a').enabled, true)
   assert.ok(h.warnings.some((args) => String(args[0]).includes('could not open running-marker storage')))
+  h.dispose()
+})
+
+/** Minimal session log double that rejects re-entrant appends like the real Session. */
+function createTodoSession(harness, id) {
+  const events = []
+  let publishing = false
+  const session = {
+    id,
+    header: {},
+    events,
+    append(type, data = {}) {
+      if (publishing) throw new Error('re-entrant append rejected')
+      const event = { type, data }
+      events.push(event)
+      publishing = true
+      try {
+        harness.emit('session/event', session, event)
+      } finally {
+        publishing = false
+      }
+      return event
+    },
+    snapshotEvents() {
+      return [...events]
+    },
+  }
+  return session
+}
+
+const todoSample = [
+  { content: 'read the code', status: 'in_progress' },
+  { content: 'write the fix', status: 'pending' },
+]
+
+test('todo restore: the last visible checklist is re-published when the revived turn starts', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  exposeAgent(h, a)
+
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  h.emit('agent/error', { agent: a, error: new Error('provider down') })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider down' } } })
+  await waitFor(() => a.sent.length === 1, 1500, 'revive sent')
+  assert.equal(session.events.filter(event => event.type === 'todo/write').length, 1,
+    'nothing is restored before the next turn starts')
+
+  session.append('turn/start', { turn: 2 })
+  await waitFor(() => session.events.filter(event => event.type === 'todo/write').length === 2, 500, 'todo restore')
+  const writes = session.events.filter(event => event.type === 'todo/write')
+  assert.deepEqual(writes[1].data.todos, todoSample)
+  const restoredAt = session.events.indexOf(writes[1])
+  const revivedStart = session.events.findIndex(event => event.type === 'turn/start' && event.data.turn === 2)
+  assert.ok(restoredAt > revivedStart, 'the restored snapshot lands after the new turn/start')
+  assert.ok(!h.warnings.some(args => String(args[0]).includes('could not restore the todo list')))
+
+  // Consumed once: a later ordinary turn does not resurrect the old list again.
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  session.append('turn/start', { turn: 3 })
+  await sleep(20)
+  assert.equal(session.events.filter(event => event.type === 'todo/write').length, 2)
+  h.dispose()
+})
+
+test('todo restore: a manual continuation after a failed turn also restores the list (autoresume OFF)', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: false })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  exposeAgent(h, a)
+
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider down' } } })
+  await sleep(20)
+  assert.equal(a.sent.length, 0)
+  assert.equal(session.events.filter(event => event.type === 'todo/write').length, 1)
+
+  session.append('turn/start', { turn: 2 })
+  await waitFor(() => session.events.filter(event => event.type === 'todo/write').length === 2, 500, 'manual todo restore')
+  assert.deepEqual(session.events.filter(event => event.type === 'todo/write')[1].data.todos, todoSample)
+  h.dispose()
+})
+
+test('todo restore: max-tokens cut-off restores the checklist on the revived turn', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  exposeAgent(h, a)
+
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  session.append('turn/end', { turn: 1, reason: { kind: 'max-tokens' } })
+  await waitFor(() => a.sent.length === 1, 1500, 'max-tokens revive')
+  session.append('turn/start', { turn: 2 })
+  await waitFor(() => session.events.filter(event => event.type === 'todo/write').length === 2, 500, 'todo restore')
+  assert.deepEqual(session.events.filter(event => event.type === 'todo/write')[1].data.todos, todoSample)
+  h.dispose()
+})
+
+test('todo restore: restoreTodos=false disables the restore entirely', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: true, restoreTodos: false })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  exposeAgent(h, a)
+
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  h.emit('agent/error', { agent: a, error: new Error('provider down') })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider down' } } })
+  await waitFor(() => a.sent.length === 1, 1500, 'revive sent')
+  session.append('turn/start', { turn: 2 })
+  await sleep(30)
+  assert.equal(session.events.filter(event => event.type === 'todo/write').length, 1)
+  h.dispose()
+})
+
+test('todo restore: a completed turn does not resurrect a stale checklist on the next turn', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  exposeAgent(h, a)
+
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  session.append('turn/start', { turn: 2 })
+  await sleep(30)
+  assert.equal(session.events.filter(event => event.type === 'todo/write').length, 1)
+  h.dispose()
+})
+
+test('todo restore: an explicitly emptied list is not restored', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: true })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  exposeAgent(h, a)
+
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  session.append('todo/write', { todos: [] })
+  h.emit('agent/error', { agent: a, error: new Error('provider down') })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider down' } } })
+  await waitFor(() => a.sent.length === 1, 1500, 'revive sent')
+  session.append('turn/start', { turn: 2 })
+  await sleep(30)
+  assert.equal(session.events.filter(event => event.type === 'todo/write').length, 2)
+  h.dispose()
+})
+
+test('todo restore: a manual continuation restores the list even without an agents registry', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: false })
+  const a = createModelAgent(h, 'session-a')
+  const session = createTodoSession(h, 'session-a')
+  a.session = session
+  // No exposeAgent(h, a): the host cannot resolve the live agent by id, and
+  // the chat never had autoresume state. The todo snapshot is kept per session.
+  session.append('turn/start', { turn: 1 })
+  session.append('todo/write', { todos: todoSample })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'provider down' } } })
+  await sleep(20)
+  assert.equal(a.sent.length, 0)
+
+  session.append('turn/start', { turn: 2 })
+  await waitFor(() => session.events.filter(event => event.type === 'todo/write').length === 2, 500, 'todo restore')
+  assert.deepEqual(session.events.filter(event => event.type === 'todo/write')[1].data.todos, todoSample)
   h.dispose()
 })

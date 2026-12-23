@@ -30,6 +30,8 @@ window.__ModuleLoader__.load({
         infiniteAttemptsHint: 'When the fallback chain is exhausted, wrap back to the main model. Turn OFF to stop after the last fallback has also failed.',
         reviveOnMaxTokens: 'Revive on max-tokens?',
         reviveOnMaxTokensHint: 'When a reply ends because it hit the output token limit (max-tokens), send a continuation on the current model. This is not counted as a failure and never switches the model. Default ON.',
+        restoreTodos: 'Restore the todo list after a failure?',
+        restoreTodosHint: 'When a turn fails or is cut off and the next turn starts (revived automatically or continued manually), re-publish the last visible todo list as the official todo/write session event so the tasks panel comes back. Nothing is added to the model prompt. Default ON.',
         restoreInterruptedOnStartup: 'Restore interrupted sessions on startup',
         restoreInterruptedOnStartupHint: 'When DSH starts, continue root sessions that had autoresume ON and were cut off by the restart. OFF by default. Root sessions only, not subagents.',
         subagentLabel: 'Auto-resume',
@@ -93,6 +95,8 @@ window.__ModuleLoader__.load({
         infiniteAttemptsHint: 'Когда резервная цепочка исчерпана, цикл возвращается к основной модели. ВЫКЛ — остановиться после последней резервной.',
         reviveOnMaxTokens: 'Возрождать при max-tokens?',
         reviveOnMaxTokensHint: 'Если ответ оборвался по лимиту токенов (max-tokens), отправить продолжение на текущей модели. Это не считается сбоем и не переключает модель. По умолчанию ВКЛ.',
+        restoreTodos: 'Восстанавливать список дел после сбоя?',
+        restoreTodosHint: 'Если ход завершился ошибкой или обрезан по лимиту, при старте следующего хода (возобновление плагином или ручное продолжение) заново опубликовать последний видимый список дел официальным событием сессии todo/write — панель задач вернётся. В подсказку модели ничего не добавляется. По умолчанию ВКЛ.',
         restoreInterruptedOnStartup: 'Восстанавливать прерванные сессии при запуске',
         restoreInterruptedOnStartupHint: 'При запуске DSH продолжать корневые сессии, где autoresume был ВКЛ и ход был прерван перезапуском. По умолчанию ВЫКЛ. Только корневые сессии, не субагенты.',
         subagentLabel: 'Автопродолжение',
@@ -252,6 +256,7 @@ window.__ModuleLoader__.load({
       failureWindowMinutes: String(value?.failureWindowMinutes ?? 15),
       infiniteAttempts: value?.infiniteAttempts !== false,
       reviveOnMaxTokens: value?.reviveOnMaxTokens !== false,
+      restoreTodos: value?.restoreTodos !== false,
       restoreInterruptedOnStartup: value?.restoreInterruptedOnStartup === true,
       fallbackModels: Array.isArray(value?.fallbackModels) ? value.fallbackModels.map(normalizeFallback) : [],
     })
@@ -297,7 +302,7 @@ window.__ModuleLoader__.load({
       }, [
         value?.defaultEnabled, value?.delayMs, value?.continueText, value?.failureThreshold,
         value?.failureWindowMinutes, value?.infiniteAttempts, value?.reviveOnMaxTokens, JSON.stringify(value?.fallbackModels ?? []),
-        value?.restoreInterruptedOnStartup,
+        value?.restoreInterruptedOnStartup, value?.restoreTodos,
       ])
 
       React.useEffect(() => {
@@ -426,6 +431,7 @@ window.__ModuleLoader__.load({
             failureWindowMinutes: windowMinutes,
             infiniteAttempts: draft.infiniteAttempts !== false,
             reviveOnMaxTokens: draft.reviveOnMaxTokens !== false,
+            restoreTodos: draft.restoreTodos !== false,
             restoreInterruptedOnStartup: draft.restoreInterruptedOnStartup === true,
             fallbackModels,
           },
@@ -450,6 +456,7 @@ window.__ModuleLoader__.load({
         if (String(next.failureWindowMinutes) !== String(Number(prev.failureWindowMinutes))) ops.push({ op: 'set', path: ['failureWindowMinutes'], value: next.failureWindowMinutes })
         if (next.infiniteAttempts !== prev.infiniteAttempts) ops.push({ op: 'set', path: ['infiniteAttempts'], value: next.infiniteAttempts })
         if (next.reviveOnMaxTokens !== prev.reviveOnMaxTokens) ops.push({ op: 'set', path: ['reviveOnMaxTokens'], value: next.reviveOnMaxTokens })
+        if (next.restoreTodos !== prev.restoreTodos) ops.push({ op: 'set', path: ['restoreTodos'], value: next.restoreTodos })
         if (next.restoreInterruptedOnStartup !== prev.restoreInterruptedOnStartup) ops.push({ op: 'set', path: ['restoreInterruptedOnStartup'], value: next.restoreInterruptedOnStartup })
         if (JSON.stringify(next.fallbackModels) !== JSON.stringify(prev.fallbackModels)) ops.push({ op: 'set', path: ['fallbackModels'], value: next.fallbackModels })
         if (ops.length === 0) {
@@ -570,6 +577,7 @@ window.__ModuleLoader__.load({
         shortWindow ? h('p', { style: styles.warn }, t('shortWindow')) : null,
         checkbox('infiniteAttempts', 'infiniteAttempts', 'infiniteAttemptsHint'),
         checkbox('reviveOnMaxTokens', 'reviveOnMaxTokens', 'reviveOnMaxTokensHint'),
+        checkbox('restoreTodos', 'restoreTodos', 'restoreTodosHint'),
         checkbox('restoreInterruptedOnStartup', 'restoreInterruptedOnStartup', 'restoreInterruptedOnStartupHint'),
         h('div', { style: styles.field },
           h('div', { style: styles.label }, t('fallbackModels')),
