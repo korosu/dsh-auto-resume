@@ -42,6 +42,9 @@ jobs:
       - name: Build DSH host libraries
         working-directory: dsh
         run: pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
+      - name: Build DSH native host addon
+        working-directory: dsh
+        run: pnpm run build:native-system
       - run: npm ci --legacy-peer-deps
       - run: npm run build
       - run: npm run test:integration

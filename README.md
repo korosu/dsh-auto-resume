@@ -337,7 +337,7 @@ npm run test:integration  # real Cordis/AgentLoop/GoalService/CommandRuntime + S
 
 CI runs the unit/client suite on Node 22, rebuilds and rejects stale committed `dist/` artifacts, and
 runs the real integration suite on Node 24 against the DSH `dsh-v0.3.0-rc.3` tag. The integration job
-installs DSH with its frozen pnpm lockfile, builds its host libraries, then points
+installs DSH with its frozen pnpm lockfile, builds its host libraries and native flock addon, then points
 `DSH_SOURCE_CHECKOUT` at that checkout. The weekly schedule re-runs both jobs.
 
 `test:integration` imports the built DeepSeek Harness libraries from a local checkout of the DeepSeek

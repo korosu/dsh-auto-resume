@@ -11,6 +11,8 @@ Patch release fixing a race in the startup-recovery integration test. Runtime be
 - The simulated-restart test now flushes DSH session persistence before disposing the first host. DSH
   materializes a new session lazily; on slower filesystems the model request could start before the first
   append reached disk, leaving no stored session for the recovery pass to resume.
+- Linux CI now builds DSH's native flock addon as well as its host libraries, so the persistence flush
+  exercises the same locking path as a real host.
 
 ## 0.5.1 — 2026-12-24
 
