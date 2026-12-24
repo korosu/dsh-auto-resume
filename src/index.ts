@@ -229,20 +229,24 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   const writeMarker = (sessionId: string, on: boolean, targetTable: TableLike): void => {
     markerWrites = markerWrites.then(async () => {
       // A newer transition may have superseded this queued write.
-      if (markerDesired.get(sessionId) !== on) return
+      console.error('[ar-debug] writeMarker start', sessionId, on, markerDesired.get(sessionId))
+      if (markerDesired.get(sessionId) !== on) { console.error('[ar-debug] writeMarker superseded', sessionId, on); return }
       if (on) await targetTable.put(sessionId, { updatedAt: Date.now() })
       else if (typeof targetTable.delete === 'function') await targetTable.delete(sessionId)
       else throw new Error('marker storage does not support delete')
+      console.error('[ar-debug] writeMarker done', sessionId, on)
       // Only positive markers need to stay in memory. A completed clear drops
       // its map entry, so disabled/finished sessions do not accumulate forever.
       if (!on && markerDesired.get(sessionId) === false) markerDesired.delete(sessionId)
     }).catch((error: unknown) => {
+      console.error('[ar-debug] writeMarker failed', sessionId, on, String(error))
       warn('could not persist the autoresume running marker', error)
       if (markerDesired.get(sessionId) === on) markerDesired.delete(sessionId)
     })
   }
 
   const setMarker = (sessionId: string, on: boolean): void => {
+    console.error('[ar-debug] setMarker', sessionId, on, 'current', markerDesired.get(sessionId), 'markers?', !!markers)
     if (markerDesired.get(sessionId) === on) return
     markerDesired.set(sessionId, on)
     if (!markers) {
@@ -627,6 +631,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    * simply continues on the current model (unless a real error superseded it).
    */
   const reviveNow = async (agent: AgentLike, state: SessionState, token: PendingRevive, signal?: AbortSignal): Promise<void> => {
+    console.error('[ar-debug] reviveNow enter', agent.id, token.trigger, 'pending?', state.pending === token, 'epoch', state.epoch, token.epoch)
     if (state.pending !== token) return
     if (signal?.aborted || disposed || token.epoch !== state.epoch) {
       if (state.pending === token) state.pending = undefined
@@ -783,6 +788,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    * already does).
    */
   const scheduleRevive = (agent: AgentLike, state: SessionState, trigger: 'error' | 'max-tokens' | 'restart', fromMaxTokens = false): void => {
+    console.error('[ar-debug] scheduleRevive', agent.id, trigger, fromMaxTokens)
     const root = managedRoot(agent)
     const isChild = root !== undefined
     const token: PendingRevive = {
@@ -1000,6 +1006,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    * off; ordinary root sessions only, never managed subagents.
    */
   const scanInterruptedSessions = async (): Promise<void> => {
+    console.error('[ar-debug] scan enter', { disposed, readyDone, restore: cfg().restoreInterruptedOnStartup, desired: [...markerDesired] })
     if (disposed || !readyDone || !cfg().restoreInterruptedOnStartup) return
     const generation = ++scanGeneration
     const controller = (() => {
@@ -1035,12 +1042,14 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         if (disposed || generation !== scanGeneration || !cfg().restoreInterruptedOnStartup) return
         const record = resolved !== null && typeof resolved === 'object' ? resolved as Record<string, unknown> : undefined
         const agent = record && 'agent' in record ? record.agent : undefined
+        console.error('[ar-debug] scan resolved', id, isAgentLike(agent) ? { id: agent.id, status: agent.status } : resolved)
         if (!isAgentLike(agent)) {
           const failure = record?.error as { code?: unknown } | undefined
           if (failure?.code === 'session/not-found') setMarker(id, false)
           else warn(`could not restore session ${id} for autoresume`, failure)
           continue
         }
+        console.error('[ar-debug] scan prechecks', id, { managed: managedRoot(agent) !== undefined, origin: (agent as any).session?.header?.origin, effective: effectiveEnabled(agent), interrupted: interruptedTurnKind((agent as any).session), cfg: cfg().reviveOnMaxTokens })
         if (managedRoot(agent) !== undefined || (agent as any).session?.header?.origin === 'subagent') {
           setMarker(id, false)
           continue
@@ -1159,6 +1168,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   }
 
   const initStorage = async (sourceCtx?: any): Promise<void> => {
+    console.error('[ar-debug] initStorage start', !!sourceCtx)
     const readFacility = (): { open?: (spec: unknown) => Promise<DomainLike> } | undefined => {
       try {
         if (sourceCtx && typeof sourceCtx.get === 'function') {
@@ -1182,6 +1192,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         version: 1,
         tables: { [STORAGE_TABLE]: { valueSchema: toggleValueSchema } },
       })
+      console.error('[ar-debug] toggle domain opened', { disposed })
       if (disposed) {
         try { await opened.close() } catch { /* ignore */ }
         return
@@ -1238,6 +1249,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       }
       markerDomain = openedMarkers
       const openedMarkersTable = openedMarkers.table(MARKERS_TABLE)
+      console.error('[ar-debug] marker domain opened', { disposed })
       const stored = new Set<string>()
       for (const [id, value] of openedMarkersTable.entries()) {
         try {
@@ -1248,6 +1260,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         }
       }
       markers = openedMarkersTable
+      console.error('[ar-debug] stored markers', [...stored], 'touched', [...markerTouched])
       for (const id of stored) {
         // A marker changed in this process before storage attached wins.
         if (!markerTouched.has(id)) markerDesired.set(id, true)
@@ -1291,6 +1304,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       storageWaitTimer = undefined
     }
     void initStorage(sourceCtx).finally(() => {
+      console.error('[ar-debug] initStorage finally', { disposed, restore: cfg().restoreInterruptedOnStartup })
       if (disposed) return
       markReady()
       if (cfg().restoreInterruptedOnStartup) void scanInterruptedSessions()
@@ -1407,6 +1421,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
 
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
+      console.error('[ar-debug] disposer', { desired: [...markerDesired], touched: [...markerTouched], hasMarkers: !!markers, hasDomain: !!domain })
       disposed = true
       if (storageWaitTimer !== undefined) {
         clearTimeout(storageWaitTimer)
