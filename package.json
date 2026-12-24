@@ -1,6 +1,6 @@
 {
   "name": "@korosu/dsh-auto-resume",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "DeepSeek Harness plugin: revive a chat or goal after a failed turn while you are away, with a configurable fallback model chain",
   "type": "module",
   "main": "dist/index.js",
@@ -33,6 +33,7 @@
     "locale",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
     "icon.svg",
     "docs",
     "LICENSE"

@@ -1112,6 +1112,40 @@ test('parked input: a human message queued while the agent runs is re-queued aft
   }
 })
 
+test('parked input: a refused followup is restored through the real DSH inbox append and is not lost', async () => {
+  const gate = deferred()
+  const { ctx, agent, adapter, inserted } = await setup({
+    script: [
+      { gate: gate.promise, error: new Error('provider down') },
+      textResponse('auto continued'),
+      textResponse('queued human answered'),
+    ],
+    delayMs: 40,
+  })
+  try {
+    await slash(ctx, agent, '/autoresume on')
+    agent.followup(human('first'))
+    await until(() => adapter.requests.length === 1, { label: 'first request' })
+    const queued = human('queued human')
+    agent.followup(queued)
+    const originalFollowup = agent.followup.bind(agent)
+    agent.followup = message => {
+      if (message.id === queued.id) throw new Error('injected followup refusal')
+      return originalFollowup(message)
+    }
+    gate.resolve()
+    await until(() => adapter.requests.length === 3 && agent.status === 'idle', { label: 'continue then parked human turn' })
+    const texts = request => request.messages.flatMap(message => message.content.filter(block => block.type === 'text').map(block => block.text))
+    assert.ok(texts(adapter.requests[1]).includes('continue'))
+    assert.ok(texts(adapter.requests[2]).includes('queued human'))
+    assert.equal(ownMessages(inserted).length, 1)
+    assert.equal(inserted.filter(message => message.id === queued.id).length, 2, 'the original insertion plus the direct inbox restore')
+    assert.equal(agent.inbox.nextTurn.length, 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 test('parked input: with autoresume OFF the queued human message stays parked after a failure', async () => {
   const gate = deferred()
   const { ctx, agent, adapter, inserted } = await setup({

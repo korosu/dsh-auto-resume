@@ -475,6 +475,8 @@ interface AgentFailoverState {
   '/autoresume on|off|status', [])`. Явный ON в ребёнке сохраняется и перекрывает root OFF.
 - **UI:** чекбокс `restoreInterruptedOnStartup` («Restore interrupted sessions on startup?», по
   умолчанию OFF).
-- **Тесты:** `npm test` 65/65 (59 host unit + 6 headless client), `npm run test:integration` 33/33
-  (включая 3 теста парковки очереди и полный тест восстановления после рестарта с реальными
-  storage-domain, JSONL-сессиями и тестовой фикстурой `sessionController`). Только scripted adapter.
+- **Тесты (актуально на 2026-12-24):** `npm test` 87/87 (77 host unit + 10 headless client),
+  `npm run test:integration` 39/39 (включая парковку очереди, полный тест восстановления после
+  рестарта с реальными storage-domain и JSONL-сессиями, restoreTodos и регрессии аудита v0.5.1).
+  Только scripted adapter. Решения по fallback, durable-записи и startup-recovery уточнены в README
+  и `docs/HARDENING-NOTES.md`.

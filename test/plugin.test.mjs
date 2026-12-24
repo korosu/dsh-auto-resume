@@ -102,6 +102,16 @@ function createAgent(harness, id) {
         }
         return false
       },
+      append(target, message) {
+        // Match DSH's InboxTarget spelling: the getters are camelCase, but the
+        // append method only accepts the hyphenated queue names.
+        if (target !== 'next-turn' && target !== 'next-step') {
+          throw new TypeError(`invalid inbox target: ${target}`)
+        }
+        const key = target === 'next-turn' ? 'nextTurn' : 'nextStep'
+        agent.inbox[key].push(message)
+        harness.emit('agent/inbox/inserted', { agent, message })
+      },
     },
     whenIdle() {
       if (this.whenIdleImpl) return this.whenIdleImpl()
@@ -1438,4 +1448,251 @@ test('todo restore: a manual continuation restores the list even without an agen
   await waitFor(() => session.events.filter(event => event.type === 'todo/write').length === 2, 500, 'todo restore')
   assert.deepEqual(session.events.filter(event => event.type === 'todo/write')[1].data.todos, todoSample)
   h.dispose()
+})
+
+test('parked followups and steers use canonical DSH inbox targets when followup/steer refuse them', async () => {
+  const h = createHarness({ delayMs: 8 })
+  const a = createAgent(h, 'session-a')
+  await h.command(a, 'on')
+  const later = a.queue('later', 'nextTurn')
+  const urgent = a.queue('urgent', 'nextStep')
+  a.followupError = new Error('followup refused')
+  a.steerError = new Error('steer refused')
+
+  h.emit('agent/error', { agent: a, error: new Error('boom') })
+  await waitFor(
+    () => h.warnings.some((args) => String(args[0]).includes('restoring it directly to the inbox'))
+      && a.inbox.nextTurn.length === 1 && a.inbox.nextStep.length === 1,
+    1000,
+    'parked inputs restored directly to both inbox queues',
+  )
+  assert.equal(a.inbox.nextTurn[0].id, later.id)
+  assert.equal(a.inbox.nextStep[0].id, urgent.id)
+  assert.equal(a.inbox.nextTurn[0].content[0].text, 'later')
+  assert.equal(a.inbox.nextStep[0].content[0].text, 'urgent')
+  assert.equal(a.sent.length, 0)
+  assert.equal(a.steered.length, 0)
+  assert.ok(h.warnings.some((args) => String(args[0]).includes('restoring it directly to the inbox')))
+  h.dispose()
+})
+
+test('finite fallback stops when every remaining candidate is unavailable', async () => {
+  const h = createHarness(fallbackConfig({ failureThreshold: 1, infiniteAttempts: false }))
+  const a = createModelAgent(h, 'session-a')
+  h.services.llm = createLlm(['fallback/f1', 'backup/b1'])
+  await h.command(a, 'on')
+  h.emit('agent/error', { agent: a, error: new Error('1') })
+  await waitFor(() => (h.warnings.some((args) => String(args[0]).includes('no fallback model could be applied and infinite attempts are disabled'))), 1000, 'finite stop warning')
+  await sleep(30)
+  assert.equal(a.sent.length, 0, 'no continuation on the exhausted route')
+  assert.deepEqual(a.model.selected, [])
+  assert.match((await h.command(a, 'status')).text, /^autoresume: ON \(explicit\) · stopped: chain exhausted after 1 failures on main\/m1/)
+  h.emit('agent/error', { agent: a, error: new Error('2') })
+  await sleep(30)
+  assert.equal(a.sent.length, 0, 'the stopped state stays in force')
+  h.dispose()
+})
+
+test('infinite fallback still continues on the current route when every candidate is unavailable', async () => {
+  const h = createHarness(fallbackConfig({ failureThreshold: 1, infiniteAttempts: true }))
+  const a = createModelAgent(h, 'session-a')
+  h.services.llm = createLlm(['fallback/f1', 'backup/b1'])
+  await h.command(a, 'on')
+  h.emit('agent/error', { agent: a, error: new Error('1') })
+  await waitFor(() => a.sent.length === 1, 1000, 'continuation after unavailable candidates')
+  assert.equal(a.sent[0].source.kind, 'dsh-auto-resume')
+  assert.deepEqual(a.model.selected, [])
+  assert.match((await h.command(a, 'status')).text, /failures 0\/1/)
+  assert.doesNotMatch((await h.command(a, 'status')).text, /stopped/)
+  h.dispose()
+})
+
+test('a failed OFF save reports the in-memory value without claiming durability', async () => {
+  const options = {}
+  const storage = createStorage({}, options)
+  const h = createHarness({ delayMs: 8 }, { services: { storageDomain: storage } })
+  const a = createAgent(h, 'session-a')
+  assert.match((await h.command(a, 'on')).text, /^autoresume: ON \(explicit, saved\)/)
+  options.putError = new Error('disk full')
+
+  const off = await h.command(a, 'off')
+  assert.equal(off.kind, 'success')
+  assert.equal(off.text, 'autoresume: OFF (explicit)')
+  assert.equal((await h.command(a, 'status')).text, 'autoresume: OFF (explicit)')
+  assert.equal(storage.rows.get('session-a').enabled, true, 'the last durable value is still ON')
+  h.dispose()
+
+  const reloaded = createHarness({ delayMs: 8 }, { services: { storageDomain: storage } })
+  const b = createAgent(reloaded, 'session-a')
+  assert.match((await reloaded.command(b, 'status')).text, /^autoresume: ON \(explicit, saved\)/)
+  reloaded.dispose()
+})
+
+test('turning startup restore off cancels a restart that the scan already scheduled', async () => {
+  const storage = createStorage(
+    { 'session-a': { enabled: true, explicit: true, updatedAt: 1 } },
+    { markers: { 'session-a': { updatedAt: 1 } } },
+  )
+  const h = createHarness(
+    { delayMs: 70, defaultEnabled: false, restoreInterruptedOnStartup: true },
+    { services: { storageDomain: storage } },
+  )
+  const a = createModelAgent(h, 'session-a')
+  a.session = { id: 'session-a', header: {}, snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }] }
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { agent: a } } }
+  exposeAgent(h, a)
+  await waitFor(() => calls === 1, 1000, 'startup scan resolution')
+  await sleep(15)
+  h.emit('internal/update', { delayMs: 70, defaultEnabled: false, restoreInterruptedOnStartup: false }, () => undefined)
+  await sleep(110)
+  assert.equal(calls, 1)
+  assert.equal(a.sent.length, 0, 'a scheduled restart must not outlive the opt-in setting')
+  h.dispose()
+})
+
+test('turning startup restore off while resolveAgent is pending prevents a late revive', async () => {
+  const storage = createStorage(
+    { 'session-a': { enabled: true, explicit: true, updatedAt: 1 } },
+    { markers: { 'session-a': { updatedAt: 1 } } },
+  )
+  const h = createHarness(
+    { delayMs: 8, defaultEnabled: false, restoreInterruptedOnStartup: true },
+    { services: { storageDomain: storage } },
+  )
+  const a = createModelAgent(h, 'session-a')
+  a.session = { id: 'session-a', header: {}, snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }] }
+  let calls = 0
+  let release
+  h.services.sessionController = {
+    resolveAgent() {
+      calls += 1
+      return new Promise((resolve) => { release = resolve })
+    },
+  }
+  exposeAgent(h, a)
+  await waitFor(() => typeof release === 'function', 1000, 'pending resolveAgent')
+  h.emit('internal/update', { delayMs: 8, defaultEnabled: false, restoreInterruptedOnStartup: false }, () => undefined)
+  release({ agent: a })
+  await sleep(50)
+  assert.equal(calls, 1)
+  assert.equal(a.sent.length, 0, 'the obsolete scan must not schedule a revive after disable')
+  h.dispose()
+})
+
+test('startup restore does not revive a max-tokens turn when reviveOnMaxTokens is off', async () => {
+  const storage = createStorage(
+    { 'session-a': { enabled: true, explicit: true, updatedAt: 1 } },
+    { markers: { 'session-a': { updatedAt: 1 } } },
+  )
+  const h = createHarness(
+    { delayMs: 8, defaultEnabled: false, restoreInterruptedOnStartup: true, reviveOnMaxTokens: false },
+    { services: { storageDomain: storage } },
+  )
+  const a = createModelAgent(h, 'session-a')
+  a.session = {
+    id: 'session-a',
+    header: {},
+    snapshotEvents: () => [{ type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'max-tokens' } } }],
+  }
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { agent: a } } }
+  exposeAgent(h, a)
+  await waitFor(() => calls === 1, 1000, 'startup scan resolution')
+  await sleep(60)
+  assert.equal(a.sent.length, 0)
+  assert.equal(storage.markerRows.has('session-a'), true, 'the marker is kept for a later startup with the setting enabled')
+  h.dispose()
+})
+
+test('turning reviveOnMaxTokens off cancels a startup restart derived from a max-tokens turn', async () => {
+  const storage = createStorage(
+    { 'session-a': { enabled: true, explicit: true, updatedAt: 1 } },
+    { markers: { 'session-a': { updatedAt: 1 } } },
+  )
+  const h = createHarness(
+    { delayMs: 70, defaultEnabled: false, restoreInterruptedOnStartup: true, reviveOnMaxTokens: true },
+    { services: { storageDomain: storage } },
+  )
+  const a = createModelAgent(h, 'session-a')
+  a.session = {
+    id: 'session-a',
+    header: {},
+    snapshotEvents: () => [{ type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'max-tokens' } } }],
+  }
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { agent: a } } }
+  exposeAgent(h, a)
+  await waitFor(() => calls === 1, 1000, 'startup scan resolution')
+  await sleep(15)
+  h.emit('internal/update', { delayMs: 70, defaultEnabled: false, restoreInterruptedOnStartup: true, reviveOnMaxTokens: false }, () => undefined)
+  await sleep(110)
+  assert.equal(calls, 1)
+  assert.equal(a.sent.length, 0, 'a max-tokens startup restart follows the live max-tokens setting')
+  h.dispose()
+})
+
+test('/autoresume on never creates a startup marker for a running subagent', async () => {
+  const storage = createStorage()
+  const h = createHarness({ delayMs: 8, defaultEnabled: false }, { services: { storageDomain: storage } })
+  const child = createModelAgent(h, 'child-1')
+  child.status = 'running'
+  child.idle = false
+  child.session = { id: 'child-1', header: { origin: 'subagent' } }
+  exposeAgent(h, child)
+
+  assert.match((await h.command(child, 'on')).text, /^autoresume: ON \(explicit, saved\)/)
+  await sleep(25)
+  assert.equal(storage.markerRows.has('child-1'), false)
+  assert.match((await h.command(child, 'status')).text, /^autoresume: ON \(explicit, saved\)/)
+  h.dispose()
+})
+
+test('a stale running marker for a subagent is cleared when its next session event arrives', async () => {
+  const storage = createStorage({}, { markers: { 'child-1': { updatedAt: 1 } } })
+  const h = createHarness({ delayMs: 5000, defaultEnabled: true }, { services: { storageDomain: storage } })
+  const child = createModelAgent(h, 'child-1')
+  child.session = { id: 'child-1', header: { origin: 'subagent' } }
+  exposeAgent(h, child)
+  await h.command(child, 'status')
+  assert.equal(storage.markerRows.has('child-1'), true, 'precondition: legacy marker is loaded')
+
+  h.emit('session/event', child.session, { type: 'turn/start', data: {} })
+  await waitFor(() => !storage.markerRows.has('child-1'), 500, 'stale subagent marker cleared')
+  assert.ok(storage.markerDeletes.includes('child-1'))
+  h.dispose()
+})
+
+test('todo snapshot folding advances incrementally and answers historical lookups without rewinding', async () => {
+  const { readTodoSnapshot } = await import('../dist/todos.js')
+  const first = [{ content: 'first', status: 'in_progress' }]
+  const second = [{ content: 'second', status: 'pending' }]
+  const events = [
+    { type: 'turn/start', seq: 1, data: {} },
+    { type: 'todo/write', seq: 2, data: { todos: first } },
+    { type: 'turn/start', seq: 3, data: {} },
+    { type: 'todo/write', seq: 4, data: { todos: second } },
+  ]
+  let snapshots = 0
+  const session = {
+    snapshotEvents() {
+      snapshots += 1
+      return [...events]
+    },
+  }
+
+  assert.deepEqual(readTodoSnapshot(session), second)
+  assert.equal(snapshots, 1)
+  assert.deepEqual(readTodoSnapshot(session, events[1]), first, 'an older event still yields its own snapshot')
+  assert.deepEqual(readTodoSnapshot(session), second, 'the live cursor was not rewound by the historical lookup')
+  events.push({ type: 'turn/start', seq: 5, data: {} })
+  assert.equal(readTodoSnapshot(session), undefined, 'a new turn clears the incremental snapshot')
+  events.push({ type: 'todo/write', seq: 6, data: { todos: first } })
+  assert.deepEqual(readTodoSnapshot(session), first)
+})
+
+test('resolved configuration clamps delays to the JavaScript timer limit', async () => {
+  const { resolveConfig, MAX_DELAY_MS } = await import('../dist/config.js')
+  assert.equal(resolveConfig({ delayMs: 3_000_000_000 }).delayMs, MAX_DELAY_MS)
+  assert.equal(resolveConfig({ delayMs: -50 }).delayMs, 0)
 })

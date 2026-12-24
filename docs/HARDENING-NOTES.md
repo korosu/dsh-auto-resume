@@ -31,7 +31,8 @@ Original v0.1.0 did **not** work on subagents: the timer-based revive lost a rac
 ## Open items (not addressed, by design or scope)
 
 - Re-arming a goal is best-effort (`goal.resume` with public `id`/`revision`); any race surfaces as "plain continuation sent instead", never as a crash.
-- `delayMs` is unbounded below (0 = immediate) and unbounded above; no clamp beyond `>= 0`.
+- `delayMs` is clamped to `0..2147483647` milliseconds (the JavaScript timer limit); values outside
+  that range are resolved to the nearest supported delay instead of overflowing a timer.
 - Since v0.3.0 explicit `/autoresume on|off` choices are durable in `ctx.storageDomain`
   (domain `dsh_auto_resume`); failover bookkeeping (streak, anchor, `stopped`) remains
   in-process and the applied model selection is durable in the session log.
@@ -124,3 +125,42 @@ Original v0.1.0 did **not** work on subagents: the timer-based revive lost a rac
   1 full restart-recovery test using real storage-domain, JSONL session logs and a test
   `sessionController.resolveAgent` fixture; the existing max-tokens/failover/subagent tests still pass).
   Scripted adapter only, throwaway temp storage/session roots, no network.
+
+## v0.5.0 — todo restoration (2026-12-22)
+
+- `restoreTodos` (default ON) remembers the last visible `todo/write` list when a turn ends
+  abnormally and appends the official `todo/write` event in a microtask on the next `turn/start`.
+  Nothing is injected into the model prompt. The fold stops at the abnormal turn's `seq`, so a later
+  `turn/start` cannot erase the snapshot.
+- The todo reader now uses a per-session `WeakMap` cursor and advances incrementally. A historical
+  lookup before the cursor returns the correct fold without rewinding the cache; a replaced or
+  shortened log resets it. Sanitization and the official event shape are unchanged.
+
+## v0.5.1 — review fixes (2026-12-24)
+
+- **Queued input is never dropped silently.** When `agent.followup` / `agent.steer` refuses a parked
+  message, the fallback calls `inbox.append` with DSH's canonical `next-turn` / `next-step` target
+  (not the internal camelCase name). Both failures are logged; neither is swallowed.
+- **Finite failover cannot loop past its limit.** If `infiniteAttempts` is OFF and every remaining
+  candidate is unavailable or cannot be applied, the session is marked `stopped`, its running marker
+  is cleared, and no continuation is sent. With infinite attempts ON the plugin still warns and
+  continues on the current route with a fresh streak.
+- **Durability is reported only after a confirmed write.** A failed toggle `put` keeps the in-memory
+  choice but reports `explicit` (without `saved`); status checks pending dirty writes too.
+- **Startup recovery respects live settings.** Turning `restoreInterruptedOnStartup` OFF cancels a
+  scheduled restart and invalidates an in-flight scan after its asynchronous agent resolution.
+  `max-tokens` sessions are eligible only while `reviveOnMaxTokens` is ON, including startup recovery;
+  turning that setting OFF also cancels an already scheduled restart derived from a cut-off turn.
+- **Running markers are root-only.** `/autoresume on` never writes a marker for a subagent, and stale
+  child markers are cleared when observed by the event handler or scan. Successfully deleted false
+  marker intents are removed from the desired-state map.
+- **Configuration and structure.** Delays are clamped to the timer limit. Config/route helpers,
+  structural DSH contracts, and todo folding live in `src/config.ts`, `src/contracts.ts`, and
+  `src/todos.ts`; `src/index.ts` remains the Cordis runtime composition.
+- **CI.** The unit job rebuilds and rejects a dirty `dist/`; a separate Node 24 job checks out DSH
+  `dsh-v0.3.0-rc.3`, installs with its frozen pnpm lockfile, builds host libraries, and runs the real
+  integration suite.
+- **Tests:** `npm test` = 77 host + 10 headless client = 87/87; `npm run test:integration` = 39/39.
+  New regressions cover both inbox fallbacks, finite vs infinite unavailable candidates, failed
+  durable writes, startup cancellation and async scan races, max-tokens startup gating, root-only
+  markers, incremental/historical todo reads, timer clamping, and a real parked-message fallback.

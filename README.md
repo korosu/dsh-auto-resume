@@ -17,16 +17,23 @@ available as an opt-in setting (off by default).
 
 This is an unofficial community plugin. It is not affiliated with DeepSeek.
 
+See [CHANGELOG.md](CHANGELOG.md) for release notes, including the reliability fixes in 0.5.1.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `/autoresume on` | Enables auto-resume for this chat (or one specific subagent), saves the choice durably, resets the failure streak and anchors the fallback cycle at the current model. |
+| `/autoresume on` | Enables auto-resume for this chat (or one specific subagent), tries to save the choice durably, resets the failure streak and anchors the fallback cycle at the current model. |
 | `/autoresume off` | Disables auto-resume, cancels a pending revival and saves the choice. In a root chat, pending revivals of children that only inherited the toggle are cancelled too. |
 | `/autoresume status` | Shows the effective state and its source (`explicit, saved`, `explicit` or `default`), the current model, the failure streak and the next fallback — or why it stopped. |
 
 The default for a chat without an explicit saved choice is the global `defaultEnabled` setting, which
 is **OFF** by default.
+
+A toggle is reported as `explicit, saved` only after storage confirms the write. If the write fails,
+the new value still applies in memory for the current process, the status says `explicit` without
+`saved`, and the next toggle or a later storage attach retries the pending write. Storage failures are
+logged, never silently reported as durable success.
 
 In a subagent chat the Web UI hides host slash commands. Type `/autoresume` (bare, without arguments)
 there to open a small popup with **On / Off / Status**; it runs the same host command for that child
@@ -80,6 +87,9 @@ next-step messages through `agent.steer`, next-turn messages through `agent.foll
 order and message objects (same id, content and source). The continuation runs first; the re-queued
 messages are then claimed by the following turns of the repaired session. If the continuation fails
 again, the saved messages are parked and restored again on the next revival, so they are not lost.
+If `agent.followup` or `agent.steer` refuses the message, the fallback calls DSH's public
+`inbox.append` with the canonical target (`next-turn` or `next-step`). A failed fallback is warned
+explicitly instead of being swallowed.
 With auto-resume **OFF** the inbox is left completely untouched (stock DSH behaviour).
 
 A reply cut off by the model's output token limit ends its turn normally with reason `max-tokens`; it is
@@ -166,8 +176,10 @@ marked with a warning.
   chain sets `stopped`; `/autoresume status` then shows
   `stopped: chain exhausted after N failures on provider/model`. `/autoresume on`, a manual model
   change, or a successful turn clears `stopped`.
-- A candidate that fails `llm.resolveCallConfig` validation is skipped without burning attempts; if
-  none can be applied the plugin warns and continues on the current route.
+- A candidate that fails `llm.resolveCallConfig` validation is skipped without burning attempts. If
+  none can be applied, `infiniteAttempts: true` warns and continues on the current route with a fresh
+  streak; `infiniteAttempts: false` warns and stops the session instead of continuing past the
+  configured attempt limit.
 - For a normal session the plugin validates with `ctx.llm.resolveCallConfig` and calls
   `agent.model.select(selection)` directly. It does not use `session-controller.selectModel`, which
   would also save the global default model. The choice is appended to the session as a durable
@@ -220,12 +232,17 @@ nothing is auto-resumed after a restart unless this setting is enabled.
 With it ON, the plugin scans the running markers once its storage is ready (and again whenever the
 setting is turned ON live). It skips sessions that are no longer effectively enabled or are currently
 running, resolves each remaining root session through the host `sessionController.resolveAgent`, checks
-that the session's latest turn was interrupted (`interrupted`, `error`, `max-tokens`, or `aborted` with
-reason `disposed`), then schedules a revive after `delayMs`: the continuation is sent on the current
+that the session's latest turn was interrupted (`interrupted`, `error`, `max-tokens` only while
+`reviveOnMaxTokens` is ON, or `aborted` with reason `disposed`), then schedules a revive after `delayMs`: the continuation is sent on the current
 model, an active disarmed goal is re-armed, and the restart revive is not counted as a failure (no
 streak increment, no fallback switch). Subagent sessions are not marked and are not restored this way;
 an interrupted child is left to its parent. Failover bookkeeping (streak, anchor, `stopped`) starts
 fresh after a restart; the applied model selection itself is in the session log.
+Turning `restoreInterruptedOnStartup` OFF cancels already scheduled restart revivals and invalidates an
+in-flight scan, so an asynchronous `resolveAgent` cannot revive a session after the setting changed.
+Turning `reviveOnMaxTokens` OFF likewise cancels a pending startup revival whose trigger was a
+`max-tokens` cut-off. Only root sessions maintain running markers; `/autoresume on` in a subagent never
+creates a root marker, and stale child markers are removed when observed.
 
 ### Subagents
 
@@ -282,9 +299,10 @@ dsh plugin --profile web remove @korosu/dsh-auto-resume
   in-process; the applied model selection persists in the session. Startup recovery of interrupted
   sessions is opt-in (`restoreInterruptedOnStartup: false` by default) and applies to root sessions only;
   it needs the host `sessionController` service and working marker storage.
-- Re-queuing parked messages relies on the host's public inbox removal (`inbox.remove`), `agent.steer`
-  and `agent.followup`. If restoring one fails, the plugin warns and tries to append it back to its
-  original queue.
+- Re-queuing parked messages relies on the host's public inbox removal (`inbox.remove`), `agent.steer`,
+  `agent.followup` and `inbox.append`. If restoring one fails, the plugin warns and tries to append it
+  back to its original queue using the canonical DSH target (`next-turn` / `next-step`); a second
+  failure is also logged.
 - No model-request retries and no backoff. With `infiniteAttempts: true` a permanently failing chat is
   revived once per `delayMs` until switched off; with it OFF the chain stops after the configured
   attempts.
@@ -316,6 +334,11 @@ npm run build             # tsc (host) + copies src/client.js to dist/client.js
 npm run test:client       # headless client checks only
 npm run test:integration  # real Cordis/AgentLoop/GoalService/CommandRuntime + SubagentRuntime + storage-domain with a scripted adapter
 ```
+
+CI runs the unit/client suite on Node 22, rebuilds and rejects stale committed `dist/` artifacts, and
+runs the real integration suite on Node 24 against the DSH `dsh-v0.3.0-rc.3` tag. The integration job
+installs DSH with its frozen pnpm lockfile, builds its host libraries, then points
+`DSH_SOURCE_CHECKOUT` at that checkout. The weekly schedule re-runs both jobs.
 
 `test:integration` imports the built DeepSeek Harness libraries from a local checkout of the DeepSeek
 Harness repository. Set `DSH_SOURCE_CHECKOUT` to its root (the directory containing

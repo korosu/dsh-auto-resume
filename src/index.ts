@@ -28,234 +28,23 @@
  * does not back off.
  */
 
-import z from '@deepseek-ai/schemastery'
+import type {
+  AgentLike, CommandDefinitionLike, CommandInvocationLike, CommandResultLike, DomainLike,
+  GoalsServiceLike, GoalViewLike, LlmServiceLike, ParkedInput, PendingRevive, PluginContext, SessionState,
+  SubagentsServiceLike, TableLike, ToggleRecord,
+} from './contracts.js'
+import {
+  buildCycle, normalizeRoute, resolveConfig, routeKeyOf, routeLabel, sameRoute,
+  type ResolvedConfig, type Route,
+} from './config.js'
+import { interruptedTurnKind, readTodoSnapshot, type TodoItem } from './todos.js'
+export { Config } from './config.js'
 
 export const name = 'dsh-auto-resume'
 
 /** `commands` is required; goals/agents/subagents/llm/storageDomain are optional. */
 export const inject = ['commands']
 
-/** Native volatile configuration (editable live from the Plugins page). */
-export const Config = z.object({
-  defaultEnabled: z.boolean()
-    .default(false)
-    .description('Включать autoresume по умолчанию для новых сессий. По умолчанию выключено; явные /autoresume on|off сохраняются отдельно и переживают перезагрузку плагина/DSH.')
-    .volatile(),
-  delayMs: z.number()
-    .default(5000)
-    .min(0)
-    .description('Фиксированная задержка перед возобновлением, мс (без backoff).')
-    .volatile(),
-  continueText: z.string()
-    .default('continue')
-    .description('Текст сообщения-возобновления.')
-    .volatile(),
-  failureThreshold: z.number()
-    .default(3)
-    .min(1)
-    .step(1)
-    .description('Сколько падений подряд на текущем маршруте допускается до переключения на резервную модель.')
-    .volatile(),
-  failureWindowMinutes: z.number()
-    .default(15)
-    .min(0)
-    .description('Падения считаются подряд, если между соседними падениями не больше этого времени, минут; 0 — без ограничения по времени.')
-    .volatile(),
-  infiniteAttempts: z.boolean()
-    .default(true)
-    .description('Бесконечные попытки: после конца цепочки возвращаться к основной модели и никогда не останавливаться. Если выключено — остановиться после исчерпания цепочки.')
-    .volatile(),
-  reviveOnMaxTokens: z.boolean()
-    .default(true)
-    .description('Возобновлять ход после обрезки ответа по лимиту токенов (turn/end max-tokens): отправить продолжение на текущей модели. Не считается сбоем для порога и резервных моделей.')
-    .volatile(),
-  restoreTodos: z.boolean()
-    .default(true)
-    .description('Восстанавливать список дел (todo) после сбоя или обрезки хода: при следующем ходе (возобновление плагином или ручное продолжение) заново записать последний видимый список в журнал сессии событием todo/write, чтобы панель задач снова стала видимой. Текст в подсказку модели не добавляется.')
-    .volatile(),
-  restoreInterruptedOnStartup: z.boolean()
-    .default(false)
-    .description('При запуске DSH автоматически продолжать корневые сессии с включённым autoresume, прерванные перезапуском (по умолчанию выключено).')
-    .volatile(),
-  fallbackModels: z.array(z.object({
-    provider: z.string().required().description('Провайдер (id из каталога).'),
-    model: z.string().required().description('Модель.'),
-    reasoningEffort: z.string().description('Необязательный reasoning effort; пусто — значение адаптера по умолчанию.'),
-  }))
-    .default([])
-    .description('Упорядоченная цепочка резервных моделей: provider, model, необязательный reasoningEffort.')
-    .volatile(),
-})
-
-interface ResolvedConfig {
-  readonly defaultEnabled: boolean
-  readonly delayMs: number
-  readonly continueText: string
-  readonly failureThreshold: number
-  readonly failureWindowMinutes: number
-  readonly infiniteAttempts: boolean
-  readonly reviveOnMaxTokens: boolean
-  readonly restoreTodos: boolean
-  readonly restoreInterruptedOnStartup: boolean
-  readonly fallbackModels: readonly Route[]
-}
-
-interface Route {
-  readonly provider: string
-  readonly model: string
-  readonly reasoningEffort?: string
-}
-
-interface AgentModelLike {
-  current?(): unknown
-  select?(selection: Route): void
-}
-
-interface AgentLike {
-  readonly id: string
-  readonly status?: string
-  readonly inbox?: {
-    readonly nextTurn?: readonly unknown[]
-    readonly nextStep?: readonly unknown[]
-    remove?(messageId: string): boolean
-  }
-  readonly model?: AgentModelLike
-  whenIdle(): Promise<void>
-  followup(message: unknown): void
-  steer?(message: unknown): void
-  runMaintenance?<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T>
-}
-
-interface GoalViewLike {
-  readonly id: string
-  readonly revision: number
-  readonly phase: string
-  readonly activation: string
-  readonly roundsStarted: number
-  readonly maxGoalRounds: number
-}
-
-interface GoalsServiceLike {
-  get(agent: AgentLike): GoalViewLike | undefined
-  resume(agent: AgentLike, ref: { id: string; revision: number }): unknown
-}
-
-interface SubagentsServiceLike {
-  rootOf(agent: AgentLike): unknown
-  selectModel?(childId: string, selection: Route, authority: unknown, signal: AbortSignal): Promise<unknown>
-}
-
-interface LlmServiceLike {
-  resolveCallConfig(config: Route, signal?: AbortSignal): Promise<unknown>
-}
-
-interface ToggleRecord {
-  readonly enabled: boolean
-  readonly explicit: true
-  readonly updatedAt: number
-}
-
-interface TableLike {
-  entries(): IterableIterator<[string, unknown]>
-  get?(key: string): unknown
-  put(key: string, value: unknown): Promise<void>
-  delete?(key: string): Promise<boolean>
-}
-
-interface DomainLike {
-  table(name: string): TableLike
-  close(): Promise<void>
-}
-
-interface CommandInvocationLike {
-  readonly agent?: unknown
-  readonly rawInput?: unknown
-}
-
-interface CommandResultLike {
-  readonly kind: 'success' | 'error'
-  readonly text?: string
-}
-
-interface CommandDefinitionLike {
-  readonly name: string
-  readonly description: string
-  readonly input?: { readonly hint?: string }
-  readonly handler: (invocation: CommandInvocationLike) => Promise<CommandResultLike> | CommandResultLike
-}
-
-interface PluginContext {
-  readonly commands: {
-    register(definition: CommandDefinitionLike): () => void
-  }
-  on(event: string, listener: (...args: any[]) => unknown): () => void
-  effect?(execute: () => () => void): unknown
-  get?(service: string): unknown
-  /** Cordis: run a child fiber once the listed services are available. */
-  inject?(deps: string[], callback: (scope: any) => unknown): unknown
-  readonly logger?: { warn?: (...args: unknown[]) => void }
-}
-
-interface PendingRevive {
-  timer: ReturnType<typeof setTimeout> | undefined
-  readonly epoch: number
-  /** What scheduled this revive: a real error or a turn cut off by max-tokens. */
-  readonly trigger: 'error' | 'max-tokens' | 'restart'
-  /** True when the errored agent is a live managed in-process subagent. */
-  readonly isChild: boolean
-  readonly root?: AgentLike
-  readonly rootId?: string
-  /** Set when this child currently inherits its tree root's toggle. */
-  readonly inheritedFromRoot: boolean
-  holdStarted?: boolean
-  /** Resolves the hold's delay wait early (human activity, OFF, dispose). */
-  cancelWait?: () => void
-}
-
-interface ParkedInput {
-  readonly message: unknown
-  readonly target: 'nextTurn' | 'nextStep'
-}
-
-interface SessionState {
-  /** Meaningful when `explicit` is true; otherwise the effective value is live. */
-  enabled: boolean
-  /** True once the user ran /autoresume on or off for this chat itself. */
-  explicit: boolean
-  epoch: number
-  pending?: PendingRevive
-  readonly ownIds: Set<string>
-  /** Consecutive failures on the current route (series with TTL). */
-  streak: number
-  lastFailureAt: number | null
-  /** Route the current failure series belongs to (provider/model/effort). */
-  routeKey: string | null
-  /** Stopped after chain exhaustion (only when infiniteAttempts is false). */
-  stopped: boolean
-  /** The route the switching episode started from. */
-  anchorRoute: Route | null
-  /** Position of the current route in the rebuilt cycle (informational). */
-  currentIndex: number
-  /** Non-zero while this plugin is applying its own model selection. */
-  applyingSelection: number
-  /**
-   * Todo list visible at the end of an abnormally ended turn; re-appended as a
-   * todo/write session event when the next turn starts (revived or manual).
-   */
-  pendingTodoRestore?: TodoItem[]
-}
-
-type TodoStatus = 'pending' | 'in_progress' | 'completed'
-
-interface TodoItem {
-  readonly content: string
-  readonly status: TodoStatus
-}
-
-const DEFAULT_DELAY_MS = 5000
-const DEFAULT_CONTINUE_TEXT = 'continue'
-const DEFAULT_FAILURE_THRESHOLD = 3
-const DEFAULT_FAILURE_WINDOW_MINUTES = 15
 const SOURCE_KIND = 'dsh-auto-resume'
 const STORAGE_DOMAIN = 'dsh_auto_resume'
 const STORAGE_TABLE = 'toggles'
@@ -263,151 +52,6 @@ const MARKERS_DOMAIN = 'dsh_auto_resume_running'
 const MARKERS_TABLE = 'running'
 /** How long to wait for a late storageDomain provider before starting anyway. */
 const STORAGE_WAIT_MS = 2000
-
-function readValue(value: unknown): unknown {
-  if (value !== null && typeof value === 'object') {
-    const getter = (value as { get?: unknown }).get
-    if (typeof getter === 'function') {
-      try {
-        return (getter as () => unknown).call(value)
-      } catch {
-        return undefined
-      }
-    }
-  }
-  return value
-}
-
-function normalizeRoute(value: unknown): Route | undefined {
-  if (value === null || typeof value !== 'object') return undefined
-  const record = value as Record<string, unknown>
-  if (typeof record.provider !== 'string' || record.provider.length === 0) return undefined
-  if (typeof record.model !== 'string' || record.model.length === 0) return undefined
-  const route: { provider: string; model: string; reasoningEffort?: string } = {
-    provider: record.provider,
-    model: record.model,
-  }
-  if (typeof record.reasoningEffort === 'string' && record.reasoningEffort.length > 0) {
-    route.reasoningEffort = record.reasoningEffort
-  }
-  return route
-}
-
-function routeKeyOf(route: Route | undefined): string | undefined {
-  if (!route) return undefined
-  return `${route.provider}\u0000${route.model}\u0000${route.reasoningEffort ?? ''}`
-}
-
-function routeLabel(route: Route | undefined): string {
-  return route ? `${route.provider}/${route.model}` : 'unknown'
-}
-
-function sameRoute(a: Route | undefined, b: Route | undefined): boolean {
-  const ak = routeKeyOf(a)
-  return ak !== undefined && ak === routeKeyOf(b)
-}
-
-/** Keep only well-formed todo items; an empty or invalid list means "nothing to restore". */
-function sanitizeTodos(value: unknown): TodoItem[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const todos: TodoItem[] = []
-  for (const item of value) {
-    if (item === null || typeof item !== 'object') continue
-    const record = item as Record<string, unknown>
-    const content = typeof record.content === 'string' ? record.content : ''
-    const status = record.status
-    if (content.trim().length === 0) continue
-    if (status !== 'pending' && status !== 'in_progress' && status !== 'completed') continue
-    todos.push({ content, status })
-  }
-  return todos.length > 0 ? todos : undefined
-}
-
-/**
- * The todo list currently visible in the todos panel: the latest todo/write
- * snapshot since the most recent turn/start, folded from the session log the
- * same way the host todo projection folds it. Reads the authoritative session
- * events (not a cached view) so it is correct even while the projection is
- * being updated for the current event.
- */
-function readTodoSnapshot(session: any, through?: any): TodoItem[] | undefined {
-  try {
-    if (!session || typeof session.snapshotEvents !== 'function') return undefined
-    const all = session.snapshotEvents()
-    if (!Array.isArray(all)) return undefined
-    // When a specific event is being handled (turn/end), fold the log only up
-    // to that event. Event handlers may run after later events already landed
-    // (e.g. while startup waits for storage and queues session/event); reading
-    // the live end of the log would see a following turn/start and wrongly
-    // conclude that the checklist was already reset.
-    let events = all
-    if (through) {
-      const index = typeof through.seq === 'number'
-        ? all.findIndex((item: any) => item && item.seq === through.seq)
-        : all.indexOf(through)
-      if (index >= 0) events = all.slice(0, index + 1)
-    }
-    let current: TodoItem[] | undefined
-    for (const event of events) {
-      if (!event || typeof event.type !== 'string') continue
-      if (event.type === 'turn/start') current = undefined
-      else if (event.type === 'todo/write') current = sanitizeTodos(event.data?.todos)
-    }
-    return current
-  } catch {
-    return undefined
-  }
-}
-
-function resolveConfig(raw: unknown): ResolvedConfig {
-  const input = raw !== null && typeof raw === 'object' ? raw as Record<string, unknown> : {}
-  const delayValue = readValue(input.delayMs)
-  const delay = typeof delayValue === 'number' && Number.isFinite(delayValue)
-    ? Math.max(0, delayValue)
-    : DEFAULT_DELAY_MS
-  const textValue = readValue(input.continueText)
-  const continueText = typeof textValue === 'string' && textValue.length > 0
-    ? textValue
-    : DEFAULT_CONTINUE_TEXT
-  const thresholdValue = readValue(input.failureThreshold)
-  const failureThreshold = typeof thresholdValue === 'number' && Number.isFinite(thresholdValue) && thresholdValue >= 1
-    ? Math.floor(thresholdValue)
-    : DEFAULT_FAILURE_THRESHOLD
-  const windowValue = readValue(input.failureWindowMinutes)
-  const failureWindowMinutes = typeof windowValue === 'number' && Number.isFinite(windowValue) && windowValue >= 0
-    ? windowValue
-    : DEFAULT_FAILURE_WINDOW_MINUTES
-  const infiniteValue = readValue(input.infiniteAttempts)
-  const infiniteAttempts = infiniteValue !== false
-  const reviveOnMaxTokensValue = readValue(input.reviveOnMaxTokens)
-  const reviveOnMaxTokens = reviveOnMaxTokensValue !== false
-  const restoreTodosValue = readValue(input.restoreTodos)
-  const restoreTodos = restoreTodosValue !== false
-  const restoreInterruptedValue = readValue(input.restoreInterruptedOnStartup)
-  const restoreInterruptedOnStartup = restoreInterruptedValue === true
-  const defaultEnabledValue = readValue(input.defaultEnabled)
-  const defaultEnabled = defaultEnabledValue === true
-  const fallbackValue = readValue(input.fallbackModels)
-  const fallbackModels: Route[] = []
-  if (Array.isArray(fallbackValue)) {
-    for (const item of fallbackValue) {
-      const route = normalizeRoute(item)
-      if (route) fallbackModels.push(route)
-    }
-  }
-  return {
-    defaultEnabled,
-    delayMs: delay,
-    continueText,
-    failureThreshold,
-    failureWindowMinutes,
-    infiniteAttempts,
-    reviveOnMaxTokens,
-    restoreTodos,
-    restoreInterruptedOnStartup,
-    fallbackModels,
-  }
-}
 
 function isAgentLike(value: unknown): value is AgentLike {
   const candidate = value as Partial<AgentLike> | null | undefined
@@ -461,18 +105,6 @@ const markerValueSchema = {
   },
 }
 
-function buildCycle(anchor: Route, fallbacks: readonly Route[]): Route[] {
-  const cycle: Route[] = []
-  const seen = new Set<string>()
-  for (const route of [anchor, ...fallbacks]) {
-    const key = routeKeyOf(route)
-    if (key === undefined || seen.has(key)) continue
-    seen.add(key)
-    cycle.push(route)
-  }
-  return cycle
-}
-
 export function apply(rawCtx: any, rawConfig?: unknown): void {
   const ctx = rawCtx as PluginContext
   let configRef: unknown = rawConfig ?? {}
@@ -498,6 +130,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   let markerWrites: Promise<void> = Promise.resolve()
   let disposed = false
   let readyDone = false
+  /** Invalidates in-flight startup recovery scans when its setting changes. */
+  let scanGeneration = 0
   const queuedEvents: Array<() => void> = []
   let ready: Promise<void>
 
@@ -594,8 +228,14 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    */
   const writeMarker = (sessionId: string, on: boolean, targetTable: TableLike): void => {
     markerWrites = markerWrites.then(async () => {
+      // A newer transition may have superseded this queued write.
+      if (markerDesired.get(sessionId) !== on) return
       if (on) await targetTable.put(sessionId, { updatedAt: Date.now() })
       else if (typeof targetTable.delete === 'function') await targetTable.delete(sessionId)
+      else throw new Error('marker storage does not support delete')
+      // Only positive markers need to stay in memory. A completed clear drops
+      // its map entry, so disabled/finished sessions do not accumulate forever.
+      if (!on && markerDesired.get(sessionId) === false) markerDesired.delete(sessionId)
     }).catch((error: unknown) => {
       warn('could not persist the autoresume running marker', error)
       if (markerDesired.get(sessionId) === on) markerDesired.delete(sessionId)
@@ -603,8 +243,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   }
 
   const setMarker = (sessionId: string, on: boolean): void => {
-    const current = markerDesired.get(sessionId) === true
-    if (current === on) return
+    if (markerDesired.get(sessionId) === on) return
     markerDesired.set(sessionId, on)
     if (!markers) {
       markerTouched.add(sessionId)
@@ -665,13 +304,20 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       try {
         if (item.target === 'nextStep' && typeof agent.steer === 'function') agent.steer(item.message)
         else agent.followup(item.message)
-      } catch (error) {
-        warn('could not re-queue a parked message after revival; keeping it in the inbox', error)
+      } catch (primaryError) {
+        warn('could not re-queue a parked message through followup/steer; restoring it directly to the inbox', primaryError)
+        const inbox = agent.inbox
+        if (typeof inbox?.append !== 'function') {
+          warn('could not restore a parked message: the inbox has no append method; the message was removed and may be lost', primaryError)
+          continue
+        }
         try {
-          const inbox = agent.inbox as { append?: (target: 'nextTurn' | 'nextStep', message: unknown) => void } | undefined
-          inbox?.append?.(item.target, item.message)
-        } catch {
-          // The original failure is already reported.
+          // DSH's InboxTarget is hyphenated even though Agent.inbox exposes
+          // nextTurn/nextStep getters. Passing the getter spelling here used
+          // to throw and lose the message because the catch was empty.
+          inbox.append(item.target === 'nextStep' ? 'next-step' : 'next-turn', item.message)
+        } catch (fallbackError) {
+          warn('could not restore a parked message directly to the inbox; the message was removed and may be lost', fallbackError)
         }
       }
     }
@@ -955,7 +601,13 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       return 'switched'
     }
     if (attempted > 0) {
-      warn('no fallback model could be applied; continuing on the current route')
+      if (!config.infiniteAttempts) {
+        state.stopped = true
+        setMarker(agent.id, false)
+        warn('no fallback model could be applied and infinite attempts are disabled; stopping on the current route')
+        return 'stopped'
+      }
+      warn('no fallback model could be applied; continuing on the current route with infinite attempts enabled')
       state.streak = 0
       return 'none'
     }
@@ -985,17 +637,16 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       return
     }
     const config = cfg()
-    if (token.trigger === 'max-tokens' && !config.reviveOnMaxTokens) {
+    if ((token.trigger === 'max-tokens' || token.fromMaxTokens === true) && !config.reviveOnMaxTokens) {
       if (state.pending === token) state.pending = undefined
       return
     }
-    const maxTokensOnly = (token.trigger === 'max-tokens' || token.trigger === 'restart')
-      && state.streak === 0 && !state.stopped
+    const maxTokensOnly = token.trigger === 'max-tokens' || token.fromMaxTokens === true
     if (!maxTokensOnly && state.stopped) {
       if (state.pending === token) state.pending = undefined
       return
     }
-    const allowQueued = token.trigger !== 'max-tokens'
+    const allowQueued = token.trigger !== 'max-tokens' && token.fromMaxTokens !== true
     if (!allowQueued && hasQueuedInput(agent)) {
       if (state.pending === token) state.pending = undefined
       return
@@ -1131,13 +782,14 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    * hold is started as soon as the agent reports idle (or immediately if it
    * already does).
    */
-  const scheduleRevive = (agent: AgentLike, state: SessionState, trigger: 'error' | 'max-tokens' | 'restart'): void => {
+  const scheduleRevive = (agent: AgentLike, state: SessionState, trigger: 'error' | 'max-tokens' | 'restart', fromMaxTokens = false): void => {
     const root = managedRoot(agent)
     const isChild = root !== undefined
     const token: PendingRevive = {
       epoch: state.epoch,
       timer: undefined,
       trigger,
+      ...(fromMaxTokens ? { fromMaxTokens: true } : {}),
       isChild,
       ...(root === undefined ? {} : { root, rootId: root.id }),
       inheritedFromRoot: isChild && !state.explicit,
@@ -1234,7 +886,12 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
   const onSessionEvent = (session: any, event: any): void => {
     const id = session?.id
     if (typeof id !== 'string' || !event || typeof event.type !== 'string') return
-    if (session?.header?.origin !== 'subagent') {
+    if (session?.header?.origin === 'subagent') {
+      // Subagents never own durable recovery markers. Clean up markers left
+      // by older versions or a race where the child was still unknown to the
+      // subagents service when /autoresume on ran.
+      if (markerDesired.get(id) === true) setMarker(id, false)
+    } else {
       if (event.type === 'turn/start') {
         setMarker(id, sessionAutoEnabled(id))
       } else if (event.type === 'turn/end') {
@@ -1336,28 +993,6 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     }
   }
 
-  /** Whether a restored session's latest turn was cut off and needs a continuation. */
-  const isInterruptedSession = (session: any): boolean => {
-    try {
-      const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
-      if (!Array.isArray(events)) return false
-      for (let index = events.length - 1; index >= 0; index--) {
-        const event = events[index]
-        if (!event || typeof event.type !== 'string') continue
-        if (event.type === 'turn/start') return true
-        if (event.type !== 'turn/end') continue
-        const reason = event.data?.reason
-        const kind = reason?.kind
-        if (kind === 'interrupted' || kind === 'error' || kind === 'max-tokens') return true
-        if (kind === 'aborted' && reason?.reason?.kind === 'disposed') return true
-        return false
-      }
-      return false
-    } catch {
-      return false
-    }
-  }
-
   /**
    * Optional startup recovery (restoreInterruptedOnStartup, default OFF).
    * Resolves only sessions that carry our marker (i.e. had autoresume ON while
@@ -1365,6 +1000,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
    * off; ordinary root sessions only, never managed subagents.
    */
   const scanInterruptedSessions = async (): Promise<void> => {
+    if (disposed || !readyDone || !cfg().restoreInterruptedOnStartup) return
+    const generation = ++scanGeneration
     const controller = (() => {
       try {
         return typeof ctx.get === 'function' ? ctx.get('sessionController') as { resolveAgent?: (id: string) => Promise<unknown> } | undefined : undefined
@@ -1380,7 +1017,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     if (ids.length === 0) return
     const run = async (): Promise<void> => {
       for (const id of ids) {
-        if (disposed || markerDesired.get(id) !== true) continue
+        if (disposed || generation !== scanGeneration || !cfg().restoreInterruptedOnStartup) return
+        if (markerDesired.get(id) !== true) continue
         if (!sessionAutoEnabled(id)) {
           setMarker(id, false)
           continue
@@ -1394,7 +1032,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
           warn(`could not restore session ${id} for autoresume`, error)
           continue
         }
-        if (disposed) return
+        if (disposed || generation !== scanGeneration || !cfg().restoreInterruptedOnStartup) return
         const record = resolved !== null && typeof resolved === 'object' ? resolved as Record<string, unknown> : undefined
         const agent = record && 'agent' in record ? record.agent : undefined
         if (!isAgentLike(agent)) {
@@ -1403,15 +1041,21 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
           else warn(`could not restore session ${id} for autoresume`, failure)
           continue
         }
-        if (agent.status === 'running') continue
-        if (!effectiveEnabled(agent)) continue
-        if (!isInterruptedSession((agent as any).session)) {
+        if (managedRoot(agent) !== undefined || (agent as any).session?.header?.origin === 'subagent') {
           setMarker(id, false)
           continue
         }
+        if (agent.status === 'running') continue
+        if (!effectiveEnabled(agent)) continue
+        const interrupted = interruptedTurnKind((agent as any).session)
+        if (!interrupted) {
+          setMarker(id, false)
+          continue
+        }
+        if (interrupted === 'max-tokens' && !cfg().reviveOnMaxTokens) continue
         const state = getState(agent.id)
         if (state.pending !== undefined) continue
-        scheduleRevive(agent, state, 'restart')
+        scheduleRevive(agent, state, 'restart', interrupted === 'max-tokens')
       }
     }
     try {
@@ -1427,7 +1071,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     const config = cfg()
     const state = getState(agent.id)
     const enabled = effectiveEnabled(agent)
-    const source = state.explicit ? (persisted.has(agent.id) ? 'explicit, saved' : 'explicit') : 'default'
+    const durable = persisted.has(agent.id) && !dirtyToggles.has(agent.id)
+    const source = state.explicit ? (durable ? 'explicit, saved' : 'explicit') : 'default'
     let text = `autoresume: ${enabled ? 'ON' : 'OFF'} (${source})`
     if (!enabled) return text
     const current = currentRoute(agent)
@@ -1449,6 +1094,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
     await ready
     const arg = String(invocation.rawInput ?? '').trim().toLowerCase()
     const state = getState(agent.id)
+    const isSubagent = managedRoot(agent) !== undefined
+      || (agent as { session?: { header?: { origin?: unknown } } }).session?.header?.origin === 'subagent'
     if (arg === 'on') {
       const wasEnabled = effectiveEnabled(agent)
       const current = currentRoute(agent)
@@ -1464,9 +1111,12 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         state.epoch += 1
         cancelPending(state)
       }
-      if (agent.status === 'running') setMarker(agent.id, true)
-      await persistToggle(agent.id, true)
-      return { kind: 'success', text: `autoresume: ON (${persisted.has(agent.id) ? 'explicit, saved' : 'explicit'})` }
+      // Running markers belong to root sessions only. A child can still be
+      // toggled explicitly, but must never become a startup-recovery target.
+      if (isSubagent) setMarker(agent.id, false)
+      else if (agent.status === 'running') setMarker(agent.id, true)
+      const saved = await persistToggle(agent.id, true)
+      return { kind: 'success', text: `autoresume: ON (${saved ? 'explicit, saved' : 'explicit'})` }
     }
     if (arg === 'off') {
       const wasEnabled = effectiveEnabled(agent)
@@ -1491,8 +1141,8 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
           }
         }
       }
-      await persistToggle(agent.id, false)
-      return { kind: 'success', text: `autoresume: OFF (${persisted.has(agent.id) ? 'explicit, saved' : 'explicit'})` }
+      const saved = await persistToggle(agent.id, false)
+      return { kind: 'success', text: `autoresume: OFF (${saved ? 'explicit, saved' : 'explicit'})` }
     }
     if (arg === '' || arg === 'status') {
       return { kind: 'success', text: statusText(agent) }
@@ -1704,7 +1354,7 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
         lastReviveOnMaxTokens = config.reviveOnMaxTokens
         if (!config.reviveOnMaxTokens) {
           for (const state of states.values()) {
-            if (state.pending?.trigger === 'max-tokens') {
+            if (state.pending?.trigger === 'max-tokens' || state.pending?.fromMaxTokens === true) {
               state.epoch += 1
               cancelPending(state)
             }
@@ -1723,7 +1373,19 @@ export function apply(rawCtx: any, rawConfig?: unknown): void {
       }
       if (lastRestoreInterruptedOnStartup !== config.restoreInterruptedOnStartup) {
         lastRestoreInterruptedOnStartup = config.restoreInterruptedOnStartup
-        if (config.restoreInterruptedOnStartup) void scanInterruptedSessions()
+        if (!config.restoreInterruptedOnStartup) {
+          // Invalidate an async resolveAgent() already in flight and cancel
+          // every continuation scheduled by startup recovery.
+          scanGeneration += 1
+          for (const state of states.values()) {
+            if (state.pending?.trigger === 'restart') {
+              state.epoch += 1
+              cancelPending(state)
+            }
+          }
+        } else if (readyDone) {
+          void scanInterruptedSessions()
+        }
       }
     } catch (error) {
       warn('configuration update handling failed', error)

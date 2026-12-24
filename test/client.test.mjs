@@ -129,7 +129,7 @@ function findByAria(tree, label) {
 }
 
 test('package manifest exposes the client artifact and the browser plugin entry', () => {
-  assert.equal(pkg.version, '0.5.0')
+  assert.equal(pkg.version, '0.5.1')
   assert.equal(pkg.exports['./client'], './dist/client.js')
   assert.ok(existsSync(path.join(root, 'dist/client.js')))
   assert.equal(pkg.dsh.client.platform, 'web')
