@@ -2,6 +2,16 @@
 
 All notable changes to `@korosu/dsh-auto-resume` are documented here.
 
+## 0.5.2 — 2026-12-24
+
+Patch release fixing a race in the startup-recovery integration test. Runtime behaviour and configuration are unchanged.
+
+### Fixed
+
+- The simulated-restart test now flushes DSH session persistence before disposing the first host. DSH
+  materializes a new session lazily; on slower filesystems the model request could start before the first
+  append reached disk, leaving no stored session for the recovery pass to resume.
+
 ## 0.5.1 — 2026-12-24
 
 Patch release containing reliability fixes from the 0.5.0 review. Configuration and commands are unchanged.

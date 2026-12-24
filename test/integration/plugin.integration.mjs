@@ -1250,6 +1250,10 @@ test('startup restore: an explicitly enabled root session interrupted by a resta
     assert.match(on.text, /ON \(explicit, saved\)/)
     agent.followup(human('work before restart'))
     await until(() => first.adapter.requests.length === 1, { label: 'turn to start before restart' })
+    // DSH materializes a new session lazily. The model request can start before
+    // the first append reaches disk, so a graceful "restart" must flush the
+    // persistence service explicitly; otherwise there is no session to resume.
+    await first.ctx.sessionPersistence.flush()
     await first.ctx.fiber.dispose()
 
     // Default OFF: booting again must not auto-restore or auto-continue anything.
