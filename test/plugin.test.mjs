@@ -1265,6 +1265,113 @@ test('startup restore ignores marked sessions that are OFF and clears their mark
   h.dispose()
 })
 
+test('startup restore isolates resolveAgent failures and clears only not-found markers', async () => {
+  const storage = createStorage({
+    'session-throw': { enabled: true, explicit: true, updatedAt: 1 },
+    'session-missing': { enabled: true, explicit: true, updatedAt: 1 },
+    'session-broken': { enabled: true, explicit: true, updatedAt: 1 },
+    'session-good': { enabled: true, explicit: true, updatedAt: 1 },
+  }, {
+    markers: {
+      'session-throw': { updatedAt: 1 },
+      'session-missing': { updatedAt: 1 },
+      'session-broken': { updatedAt: 1 },
+      'session-good': { updatedAt: 1 },
+    },
+  })
+  const h = createHarness(
+    { delayMs: 8, defaultEnabled: false, restoreInterruptedOnStartup: true },
+    { services: { storageDomain: storage } },
+  )
+  const good = createModelAgent(h, 'session-good')
+  good.session = {
+    id: 'session-good',
+    header: {},
+    snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }],
+  }
+  const calls = []
+  h.services.sessionController = {
+    async resolveAgent(id) {
+      calls.push(id)
+      if (id === 'session-throw') throw new Error('session disk unreadable')
+      if (id === 'session-missing') return { error: { code: 'session/not-found' } }
+      if (id === 'session-broken') return { error: { code: 'gateway/internal', message: 'cannot open session' } }
+      return { agent: good }
+    },
+  }
+  exposeAgent(h, good)
+
+  await waitFor(() => good.sent.length === 1, 1500, 'healthy marked session revived')
+  assert.deepEqual(calls, ['session-throw', 'session-missing', 'session-broken', 'session-good'])
+  assert.equal(storage.markerRows.has('session-throw'), true, 'unexpected resolution failure keeps the marker for a later retry')
+  assert.equal(storage.markerRows.has('session-missing'), false, 'a deleted session must not be retried forever')
+  assert.equal(storage.markerRows.has('session-broken'), true, 'other host errors keep the marker for a later retry')
+  assert.ok(h.warnings.some((args) => String(args[0]).includes('could not restore session session-throw')))
+  assert.ok(h.warnings.some((args) => String(args[0]).includes('could not restore session session-broken')))
+  h.dispose()
+})
+
+test('startup restore clears a saved marker for a managed subagent without reviving it', async () => {
+  const storage = createStorage(
+    { 'child-1': { enabled: true, explicit: true, updatedAt: 1 } },
+    { markers: { 'child-1': { updatedAt: 1 } } },
+  )
+  const h = createHarness(
+    { delayMs: 8, defaultEnabled: false, restoreInterruptedOnStartup: true },
+    { services: { storageDomain: storage } },
+  )
+  const root = createModelAgent(h, 'root-1')
+  const child = createModelAgent(h, 'child-1')
+  child.session = {
+    id: 'child-1',
+    header: { origin: 'subagent' },
+    snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }],
+  }
+  h.services.subagents = {
+    rootOf(agent) {
+      return agent === child ? root : undefined
+    },
+  }
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { agent: child } } }
+  exposeAgent(h, root, child)
+
+  await waitFor(() => calls === 1, 1000, 'subagent resolution')
+  await waitFor(() => !storage.markerRows.has('child-1'), 1000, 'subagent marker cleared')
+  await sleep(30)
+  assert.equal(child.sent.length, 0)
+  h.dispose()
+})
+
+test('startup restore skips a marked session whose agent is already running', async () => {
+  const storage = createStorage(
+    { 'session-running': { enabled: true, explicit: true, updatedAt: 1 } },
+    { markers: { 'session-running': { updatedAt: 1 } } },
+  )
+  const h = createHarness(
+    { delayMs: 8, defaultEnabled: false, restoreInterruptedOnStartup: true },
+    { services: { storageDomain: storage } },
+  )
+  const a = createModelAgent(h, 'session-running')
+  a.status = 'running'
+  a.idle = false
+  a.session = {
+    id: 'session-running',
+    header: {},
+    snapshotEvents: () => [{ type: 'turn/start', seq: 1, data: {} }],
+  }
+  let calls = 0
+  h.services.sessionController = { async resolveAgent() { calls += 1; return { agent: a } } }
+  exposeAgent(h, a)
+
+  await h.command(a, 'status')
+  await sleep(50)
+  assert.equal(calls, 0, 'an already live running agent must not be resolved a second time')
+  assert.equal(a.sent.length, 0)
+  assert.equal(storage.markerRows.has('session-running'), true)
+  h.dispose()
+})
+
 test('a running-marker storage failure is contained; toggles stay durable and a warning is logged', async () => {
   const storage = createStorage({}, { markersOpenError: new Error('marker disk broken') })
   const h = createHarness({ delayMs: 10 }, { services: { storageDomain: storage } })
@@ -1660,6 +1767,125 @@ test('a stale running marker for a subagent is cleared when its next session eve
   h.emit('session/event', child.session, { type: 'turn/start', data: {} })
   await waitFor(() => !storage.markerRows.has('child-1'), 500, 'stale subagent marker cleared')
   assert.ok(storage.markerDeletes.includes('child-1'))
+  h.dispose()
+})
+
+test('managed subagent holds its maintenance slot and continues after the delay', async () => {
+  const h = createHarness({ delayMs: 20, defaultEnabled: true })
+  const root = createModelAgent(h, 'root-1')
+  const child = createModelAgent(h, 'child-1')
+  h.services.subagents = { rootOf(agent) { return agent === child ? root : undefined } }
+  exposeAgent(h, root, child)
+
+  const holds = []
+  child.runMaintenance = (job) => {
+    const controller = new AbortController()
+    const promise = job(controller.signal)
+    holds.push({ controller, promise })
+    return promise
+  }
+  h.emit('agent/error', { agent: child })
+  assert.equal(holds.length, 1, 'the idle child claims maintenance synchronously')
+  assert.equal(child.sent.length, 0, 'the continuation is not queued before the delay')
+
+  await holds[0].promise
+  assert.equal(child.sent.length, 1)
+  assert.equal(child.sent[0].source.kind, 'dsh-auto-resume')
+  assert.deepEqual(child.sent[0].content, [{ type: 'text', text: 'continue' }])
+  h.dispose()
+})
+
+test('foreign activity cancels a held subagent revival and a later error can hold again', async () => {
+  const h = createHarness({ delayMs: 30, defaultEnabled: true })
+  const root = createModelAgent(h, 'root-1')
+  const child = createModelAgent(h, 'child-1')
+  h.services.subagents = { rootOf(agent) { return agent === child ? root : undefined } }
+  exposeAgent(h, root, child)
+
+  const holds = []
+  child.runMaintenance = (job) => {
+    const controller = new AbortController()
+    const promise = job(controller.signal)
+    holds.push({ controller, promise })
+    return promise
+  }
+  h.emit('agent/error', { agent: child })
+  await waitFor(() => holds.length === 1, 500, 'first subagent hold')
+  child.human('take over the subagent')
+  await holds[0].promise
+  assert.equal(child.sent.length, 0, 'human activity cancels the queued continuation')
+
+  h.emit('agent/error', { agent: child })
+  await waitFor(() => holds.length === 2, 500, 'second subagent hold')
+  await holds[1].promise
+  assert.equal(child.sent.length, 1)
+  h.dispose()
+})
+
+test('host cancellation of the maintenance signal drops a held subagent revival', async () => {
+  const h = createHarness({ delayMs: 100, defaultEnabled: true })
+  const root = createModelAgent(h, 'root-1')
+  const child = createModelAgent(h, 'child-1')
+  h.services.subagents = { rootOf(agent) { return agent === child ? root : undefined } }
+  exposeAgent(h, root, child)
+
+  let hold
+  child.runMaintenance = (job) => {
+    const controller = new AbortController()
+    const promise = job(controller.signal)
+    hold = { controller, promise }
+    return promise
+  }
+  h.emit('agent/error', { agent: child })
+  await waitFor(() => hold !== undefined, 500, 'subagent hold')
+  hold.controller.abort()
+  await hold.promise
+  await sleep(120)
+  assert.equal(child.sent.length, 0)
+  h.dispose()
+})
+
+test('a synchronous maintenance failure is contained and a later error can schedule a new hold', async () => {
+  const h = createHarness({ delayMs: 10, defaultEnabled: true })
+  const root = createModelAgent(h, 'root-1')
+  const child = createModelAgent(h, 'child-1')
+  h.services.subagents = { rootOf(agent) { return agent === child ? root : undefined } }
+  exposeAgent(h, root, child)
+
+  child.runMaintenance = () => { throw new Error('maintenance slot unavailable') }
+  h.emit('agent/error', { agent: child })
+  await waitFor(
+    () => h.warnings.some((args) => String(args[0]).includes('could not hold the subagent')),
+    500,
+    'maintenance failure warning',
+  )
+  assert.equal(child.sent.length, 0)
+
+  let hold
+  child.runMaintenance = (job) => {
+    const controller = new AbortController()
+    const promise = job(controller.signal)
+    hold = { controller, promise }
+    return promise
+  }
+  h.emit('agent/error', { agent: child })
+  await waitFor(() => hold !== undefined, 500, 'replacement subagent hold')
+  await hold.promise
+  assert.equal(child.sent.length, 1)
+  h.dispose()
+})
+
+test('a failed fallback selection warns and still sends the continuation', async () => {
+  const h = createHarness(fallbackConfig({ defaultEnabled: true, delayMs: 8, failureThreshold: 1, infiniteAttempts: false }))
+  const a = createModelAgent(h, 'session-a')
+  h.services.llm = createLlm()
+  exposeAgent(h, a)
+  a.model.select = () => { throw new Error('selection rejected by the host') }
+
+  h.emit('agent/error', { agent: a })
+  await waitFor(() => a.sent.length === 1, 1500, 'continuation after failed fallback selection')
+  assert.ok(h.warnings.some((args) => String(args[0]).includes('could not switch to a fallback model')))
+  assert.equal(a.sent[0].source.kind, 'dsh-auto-resume')
   h.dispose()
 })
 

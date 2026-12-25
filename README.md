@@ -17,8 +17,6 @@ available as an opt-in setting (off by default).
 
 This is an unofficial community plugin. It is not affiliated with DeepSeek.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes, including the reliability fixes in 0.5.1.
-
 ## Commands
 
 | Command | What it does |
@@ -315,7 +313,7 @@ dsh plugin --profile web remove @korosu/dsh-auto-resume
 - Subagent revival depends on the host's public `SubagentRuntime` / local provider
   (`ctx.subagents.rootOf`, `agent.runMaintenance`). If the optional `subagents` service is absent or a
   child is not a live managed resident, the plugin treats it as an ordinary agent.
-- Built and tested against DeepSeek Harness 0.3.0-rc.3.
+- Built and tested against DeepSeek Harness 0.3.0-rc.3 and 0.4.0-alpha.1.
 
 ## Development
 
@@ -339,6 +337,10 @@ CI runs the unit/client suite on Node 22, rebuilds and rejects stale committed `
 runs the real integration suite on Node 24 against the DSH `dsh-v0.3.0-rc.3` tag. The integration job
 installs DSH with its frozen pnpm lockfile, builds its host libraries and native flock addon, then points
 `DSH_SOURCE_CHECKOUT` at that checkout. The weekly schedule re-runs both jobs.
+
+Release 0.5.3 was also verified locally against real DSH `0.4.0-alpha.1` packages installed from npm
+(`@deepseek-ai/dsh-*` and `@deepseek-ai/cordis`): the integration suite passed against both that package
+set and the `0.3.0-rc.3` set.
 
 `test:integration` imports the built DeepSeek Harness libraries from a local checkout of the DeepSeek
 Harness repository. Set `DSH_SOURCE_CHECKOUT` to its root (the directory containing

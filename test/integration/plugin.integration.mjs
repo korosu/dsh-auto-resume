@@ -1211,7 +1211,7 @@ test('startup restore: an explicitly enabled root session interrupted by a resta
   const agentId = `auto-resume-restart-${randomUUID()}`
 
   class SessionControllerFixture extends Service {
-    static inject = ['agentLoop']
+    static inject = ['agents']
 
     constructor(ctx) {
       super(ctx, 'sessionController')
@@ -1219,7 +1219,7 @@ test('startup restore: an explicitly enabled root session interrupted by a resta
 
     async resolveAgent(sessionId) {
       try {
-        const handle = await this.ctx.agentLoop.resume(this.ctx, { resumeSessionId: sessionId })
+        const handle = await this.ctx.agents.resume({ resumeSessionId: sessionId })
         return { agent: handle.agent }
       } catch (error) {
         return { error: { code: 'resume-failed', message: String(error && error.message ? error.message : error) } }
